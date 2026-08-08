@@ -10,6 +10,14 @@ jobs:
   test:
     runs-on: ubuntu-latest
 
+    env:
+      DB_CONNECTION: mysql
+      DB_HOST: 127.0.0.1
+      DB_PORT: 3306
+      DB_DATABASE: securevest_test
+      DB_USERNAME: root
+      DB_PASSWORD: secret
+
     services:
       mysql:
         image: mysql:8.0
@@ -59,20 +67,6 @@ jobs:
 
       - name: Run migrations
         run: php artisan migrate --force
-        env:
-          DB_CONNECTION: mysql
-          DB_HOST: 127.0.0.1
-          DB_PORT: 3306
-          DB_DATABASE: securevest_test
-          DB_USERNAME: root
-          DB_PASSWORD: secret
 
       - name: Run tests
         run: php artisan test
-        env:
-          DB_CONNECTION: mysql
-          DB_HOST: 127.0.0.1
-          DB_PORT: 3306
-          DB_DATABASE: securevest_test
-          DB_USERNAME: root
-          DB_PASSWORD: secret
