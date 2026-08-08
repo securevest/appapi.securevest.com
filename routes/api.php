@@ -1,0 +1,119 @@
+<?php
+
+use App\Http\Controllers\AccountSecurityController;
+use App\Http\Controllers\Admin\AdminAuthController;
+use App\Http\Controllers\Admin\AdminManagementController;
+use App\Http\Controllers\Admin\AdminUserController;
+use App\Http\Controllers\Auth\AuthController;
+use App\Http\Controllers\Auth\OtpController;
+use App\Http\Controllers\Auth\PasswordResetController;
+use App\Http\Controllers\Auth\PinController;
+use App\Http\Controllers\DevToolsController;
+use App\Http\Controllers\KycController;
+use App\Http\Controllers\TransactionController;
+use App\Http\Controllers\TransferController;
+use Illuminate\Support\Facades\Route;
+
+// Every route in this file — authenticated or not — must come from the
+// real mobile app.
+Route::middleware('app.origin')->group(function () {
+
+    Route::prefix('auth')->group(function () {
+        Route::post('register', [AuthController::class, 'register'])->middleware('throttle:register');
+        Route::post('login', [AuthController::class, 'login'])->middleware('throttle:login');
+        Route::post('login/verify', [AuthController::class, 'verifyLoginOtp'])->middleware('throttle:login');
+        Route::post('login/resend-otp', [AuthController::class, 'resendLoginOtp'])->middleware('throttle:otp-send');
+
+        Route::post('otp/send', [OtpController::class, 'send'])->middleware('throttle:otp-send');
+        Route::post('otp/verify', [OtpController::class, 'verify'])->middleware('throttle:login');
+        
+        Route::post('password/reset', [PasswordResetController::class, 'reset'])
+                ->middleware('throttle:login');
+
+        Route::post('password/verify-otp', [PasswordResetController::class, 'verifyOtp'])->middleware('throttle:login');
+        Route::post('password/reset', [PasswordResetController::class, 'reset'])->middleware('throttle:login');
+
+    });
+
+    Route::middleware(['auth:sanctum', 'account.active'])->group(function () {
+        Route::post('auth/logout', [AuthController::class, 'logout']);
+
+        Route::middleware(['balance.integrity'])->group(function () {
+            Route::get('me', [AuthController::class, 'me']);
+        });
+
+        Route::post('pin/create', [PinController::class, 'create']);
+        Route::post('pin/verify', [PinController::class, 'verify'])->middleware('throttle:login');
+
+        Route::post('kyc/verify-nin', [KycController::class, 'verifyNin']);
+        Route::post('kyc/confirm-nin-otp', [KycController::class, 'confirmNinOtp']);
+        Route::post('kyc/verify-bvn', [KycController::class, 'verifyBvn']);
+        Route::post('kyc/verify-address', [KycController::class, 'verifyAddress']);
+        Route::get('wallet/accounts', [KycController::class, 'accounts']);
+
+        Route::get('transfer/banks', [TransferController::class, 'banks']);
+        Route::post('transfer/resolve-account', [TransferController::class, 'resolveAccount']);
+        Route::get('transfer/recent-beneficiaries', [TransferController::class, 'recentBeneficiaries']);
+        Route::get('transfer/limits', [TransferController::class, 'limits']);
+        Route::post('transfer/resolve-user', [TransferController::class, 'resolveUser']);
+
+        Route::get('transactions/recent', [TransactionController::class, 'recent']);
+        Route::get('transactions', [TransactionController::class, 'index']);
+        Route::get('transactions/categories', [TransactionController::class, 'categories']);
+        Route::get('transfer/recent-user-recipients', [TransferController::class, 'recentUserRecipients']);
+
+        Route::get('transfer/favorites', [TransferController::class, 'favorites']);
+        Route::post('transfer/favorites/bank', [TransferController::class, 'addBankFavorite']);
+        Route::post('transfer/favorites/user', [TransferController::class, 'addUserFavorite']);
+        Route::delete('transfer/favorites/{favoriteId}', [TransferController::class, 'removeFavorite']);
+
+        Route::post('account/password/request-otp', [AccountSecurityController::class, 'requestPasswordChangeOtp'])
+            ->middleware('throttle:otp-send');
+
+        Route::post('account/password/change', [AccountSecurityController::class, 'changePassword'])
+            ->middleware('throttle:login');
+
+        Route::post('account/pin/request-otp', [AccountSecurityController::class, 'requestPinChangeOtp'])
+            ->middleware('throttle:otp-send');
+
+        Route::post('account/pin/change', [AccountSecurityController::class, 'changePin'])
+            ->middleware('throttle:login');
+
+        Route::middleware(['balance.integrity', 'idempotent'])->group(function () {
+            Route::post('transfer/send', [TransferController::class, 'send'])->middleware('throttle:login');
+            Route::post('transfer/send-to-user', [TransferController::class, 'sendToUser'])->middleware('throttle:login');
+        });
+    });
+
+});
+
+// ADMIN
+Route::prefix('admin')->group(function () {
+
+    Route::post('login', [AdminAuthController::class, 'login'])->middleware('throttle:login');
+
+    Route::middleware(['auth:sanctum', 'is.admin'])->group(function () {
+        Route::post('logout', [AdminAuthController::class, 'logout']);
+        Route::get('me', [AdminAuthController::class, 'me']);
+
+        Route::get('users', [AdminUserController::class, 'index']);
+        Route::get('users/{user}', [AdminUserController::class, 'show']);
+        Route::get('users/{user}/activity-logs', [AdminUserController::class, 'activityLogs']);
+        Route::post('users/{user}/suspend', [AdminUserController::class, 'suspend']);
+        Route::post('users/{user}/unlock', [AdminUserController::class, 'unlock']);
+        Route::post('users/{user}/deactivate', [AdminUserController::class, 'deactivate']);
+
+        Route::middleware('is.super_admin')->group(function () {
+            Route::get('admins', [AdminManagementController::class, 'index']);
+            Route::post('admins', [AdminManagementController::class, 'store']);
+            Route::post('admins/{admin}/deactivate', [AdminManagementController::class, 'deactivate']);
+        });
+    });
+
+});
+
+// Dev environment only
+if (app()->environment(['local', 'development'])) {
+    Route::post('dev/credit-user', [DevToolsController::class, 'creditUser']);
+    Route::post('admin/bootstrap', [AdminAuthController::class, 'bootstrap']);
+}
