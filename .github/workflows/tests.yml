@@ -54,7 +54,6 @@ jobs:
       - name: Clear cached config, routes, and views
         run: |
           php artisan config:clear
-          php artisan cache:clear
           php artisan route:clear
           php artisan view:clear
 
