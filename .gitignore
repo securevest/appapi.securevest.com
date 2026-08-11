@@ -30,3 +30,7 @@ Thumbs.db
 .env.local.bak
 .env.docker.bak
 env/
+# Elastic Beanstalk Files
+.elasticbeanstalk/*
+!.elasticbeanstalk/*.cfg.yml
+!.elasticbeanstalk/*.global.yml

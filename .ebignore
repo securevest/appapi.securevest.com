@@ -1,0 +1,4 @@
+docker-compose.yml
+Dockerfile.local
+.env.local.bak
+.env.docker.bak
