@@ -7,11 +7,13 @@ use App\Http\Requests\Kyc\VerifyBvnRequest;
 use App\Http\Requests\Kyc\VerifyNinOtpRequest;
 use App\Http\Requests\Kyc\VerifyNinRequest;
 use App\Jobs\ProvisionVirtualAccountsJob;
+use App\Mail\OtpMail;
 use App\Services\ActivityLogger;
 use App\Services\BankSimulatorService;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Facades\Mail;
 use Illuminate\Validation\ValidationException;
 
 class KycController extends Controller
@@ -90,6 +92,16 @@ class KycController extends Controller
         // Talking, Twilio, etc.). For now, simulated — log it so you can
         // read the code during testing instead of receiving a real SMS.
         Log::info("[SIMULATED SMS] OTP for NIN verification (user {$user->id}): {$code}");
+
+        // Testing convenience only: since SMS is simulated, also email the
+        // code so testers can actually receive it without server access.
+        // Remove this once a real SMS provider is wired in — the phone-OTP
+        // UX (masked phone shown below) is the intended real behavior.
+        try {
+            Mail::to($user->email)->send(new OtpMail($code, 'nin_phone_verification'));
+        } catch (\Throwable $e) {
+            report($e);
+        }
 
         ActivityLogger::log(
             userId: $user->id,

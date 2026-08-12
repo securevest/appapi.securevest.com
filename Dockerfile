@@ -16,7 +16,7 @@ RUN composer install --optimize-autoloader --no-interaction --ignore-platform-re
 
 RUN chown -R www-data:www-data /var/www/storage /var/www/bootstrap/cache
 
-COPY docker/nginx/default.conf /etc/nginx/sites-available/default
+COPY docker/nginx/default.production.conf /etc/nginx/sites-available/default
 COPY docker/supervisor/supervisord.conf /etc/supervisor/conf.d/supervisord.conf
 
 EXPOSE 80
