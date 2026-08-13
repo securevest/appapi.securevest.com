@@ -122,3 +122,5 @@ if (app()->environment(['local', 'development'])) {
     Route::post('dev/credit-user', [DevToolsController::class, 'creditUser']);
     Route::post('admin/bootstrap', [AdminAuthController::class, 'bootstrap']);
 }
+
+# scs
