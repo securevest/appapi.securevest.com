@@ -12,21 +12,26 @@ use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Str;
 
-class ProcessTargetContributions extends Command
+class ProcessSavingsContributions extends Command
 {
-    protected $signature = 'savings:process-target-contributions';
-    protected $description = 'Debit due contributions for active Target savings plans and credit them to the plan.';
+    protected $signature = 'savings:process-contributions';
+    protected $description = 'Debit due recurring contributions for Target and Flexi (AutoSave) plans.';
 
     public function handle(): int
     {
-        $duePlans = SavingsPlan::where('type', 'target')
+        $duePlans = SavingsPlan::whereIn('type', ['target', 'flexi'])
             ->where('status', 'active')
             ->where('auto_debit', true)
             ->whereDate('next_contribution_date', '<=', now()->toDateString())
-            ->whereColumn('saved_amount', '<', 'target_amount')
+            ->where(function ($q) {
+                // Target plans stop once the target is reached. Flexi
+                // plans have no such ceiling — AutoSave runs indefinitely.
+                $q->where('type', 'flexi')
+                    ->orWhereColumn('saved_amount', '<', 'target_amount');
+            })
             ->get();
 
-        $this->info("Found {$duePlans->count()} target plan(s) due for contribution.");
+        $this->info("Found {$duePlans->count()} plan(s) due for contribution.");
 
         foreach ($duePlans as $plan) {
             $this->processSinglePlan($plan);
@@ -39,22 +44,26 @@ class ProcessTargetContributions extends Command
     {
         $user = $plan->user;
 
-        // Cap the contribution at what's actually left to reach the target,
-        // so the final cycle doesn't overshoot.
-        $remaining = $plan->target_amount - $plan->saved_amount;
-        $amount = min((float) $plan->contribution_amount, (float) $remaining);
+        $amount = (float) $plan->contribution_amount;
+
+        // Target plans cap the final contribution at what's left to reach
+        // the goal. Flexi has no cap — full amount every cycle.
+        if ($plan->type === 'target') {
+            $remaining = $plan->target_amount - $plan->saved_amount;
+            $amount = min($amount, (float) $remaining);
+        }
 
         if ($amount <= 0) {
             return;
         }
 
         if ($user->ngn_balance < $amount) {
-            Log::info("Skipped Target contribution for plan {$plan->id}: insufficient balance.");
+            Log::info("Skipped contribution for plan {$plan->id} ({$plan->type}): insufficient balance.");
             ActivityLogger::log(
                 userId: $user->id,
-                action: 'target_contribution_skipped',
-                description: "Insufficient balance for Target plan '{$plan->title}' contribution of ₦{$amount}",
-                metadata: ['plan_id' => $plan->id],
+                action: 'savings_contribution_skipped',
+                description: "Insufficient balance for '{$plan->title}' contribution of ₦{$amount}",
+                metadata: ['plan_id' => $plan->id, 'type' => $plan->type],
             );
             $this->advanceNextContributionDate($plan);
             return;
@@ -88,16 +97,14 @@ class ProcessTargetContributions extends Command
                 'initiated_at' => now(),
                 'completed_at' => now(),
                 'provider' => 'internal_wallet_transfer',
-                'narration' => "Target savings contribution: {$plan->title}",
+                'narration' => ($plan->type === 'target' ? 'Target' : 'Flexi AutoSave') . " contribution: {$plan->title}",
             ]);
 
             app(TransactionHashService::class)->chainAndSave($txn);
 
             $this->advanceNextContributionDate($plan);
 
-            // Target reached — mark completed, funds stay in the plan
-            // (a separate withdrawal endpoint releases them back to wallet).
-            if ($newSavedAmount >= $plan->target_amount) {
+            if ($plan->type === 'target' && $newSavedAmount >= $plan->target_amount) {
                 $plan->forceFill([
                     'status' => 'completed',
                     'completed_at' => now(),
@@ -107,8 +114,8 @@ class ProcessTargetContributions extends Command
 
             ActivityLogger::log(
                 userId: $user->id,
-                action: 'target_contribution_processed',
-                description: "₦{$amount} contributed to Target plan '{$plan->title}'",
+                action: 'savings_contribution_processed',
+                description: "₦{$amount} contributed to '{$plan->title}' ({$plan->type})",
                 metadata: ['plan_id' => $plan->id, 'amount' => $amount, 'new_saved_amount' => $newSavedAmount],
             );
         });
@@ -125,6 +132,4 @@ class ProcessTargetContributions extends Command
 
         $plan->forceFill(['next_contribution_date' => $next->toDateString()])->save();
     }
-
-    
 }

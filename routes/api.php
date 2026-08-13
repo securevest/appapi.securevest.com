@@ -85,6 +85,7 @@ Route::middleware('app.origin')->group(function () {
             Route::post('transfer/send', [TransferController::class, 'send'])->middleware('throttle:login');
             Route::post('transfer/send-to-user', [TransferController::class, 'sendToUser'])->middleware('throttle:login');
             Route::post('savings', [SavingsController::class, 'store']);
+            Route::post('savings/{plan}/withdraw', [SavingsController::class, 'withdraw']);
         });
 
     });

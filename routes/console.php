@@ -10,7 +10,9 @@ Artisan::command('inspire', function () {
 
 Schedule::command('transactions:verify-integrity')->hourly();
 
-Schedule::command('savings:process-target-contributions')->dailyAt('01:00');
+Schedule::command('savings:process-contributions')->dailyAt('01:00');
 Schedule::command('savings:process-matured-fixed-plans')->dailyAt('01:15');
+Schedule::command('savings:accrue-flexi-interest')->dailyAt('00:30');
+
 
 // scs

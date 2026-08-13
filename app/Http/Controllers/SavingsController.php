@@ -3,6 +3,7 @@
 namespace App\Http\Controllers;
 
 use App\Http\Requests\Savings\CreateSavingsPlanRequest;
+use App\Http\Requests\Savings\WithdrawSavingsRequest;
 use App\Models\SavingsPlan;
 use App\Models\Transaction;
 use App\Models\TransactionCategory;
@@ -25,7 +26,9 @@ class SavingsController extends Controller
         ['min' => 365, 'max' => 1000, 'rate' => 18.0],
     ];
 
+    
     private const FLEXI_RATE = 15.0;
+
 
     public function index(Request $request)
     {
@@ -36,6 +39,7 @@ class SavingsController extends Controller
 
         return response()->json(['plans' => $plans]);
     }
+
 
     public function store(CreateSavingsPlanRequest $request)
     {
@@ -58,6 +62,7 @@ class SavingsController extends Controller
         }
         return self::FIXED_TIERS[0]['rate'];
     }
+
 
     private function createFixed(Request $request, $user, array $data)
     {
@@ -112,6 +117,7 @@ class SavingsController extends Controller
         return response()->json(['message' => 'Fixed savings plan created.', 'plan' => $plan], 201);
     }
 
+
     private function createTarget($user, array $data)
     {
         $targetAmount = (float) $data['target_amount'];
@@ -155,6 +161,7 @@ class SavingsController extends Controller
 
         return response()->json(['message' => 'Target savings plan created.', 'plan' => $plan], 201);
     }
+
 
     private function createFlexi(Request $request, $user, array $data)
     {
@@ -209,6 +216,7 @@ class SavingsController extends Controller
         return response()->json(['message' => 'Flexi savings plan created.', 'plan' => $plan], 201);
     }
 
+
     private function recordDebit(Request $request, $user, $balanceBefore, $balanceAfter, $amount, $narration, SavingsPlan $plan): void
     {
         $category = TransactionCategory::where('slug', 'savings')->first();
@@ -237,6 +245,101 @@ class SavingsController extends Controller
         ]);
 
         app(TransactionHashService::class)->chainAndSave($txn);
+    }
+
+
+    public function withdraw(WithdrawSavingsRequest $request, SavingsPlan $plan)
+    {
+        $user = $request->user();
+
+        if ($plan->user_id !== $user->id) {
+            abort(403);
+        }
+
+        if ($plan->status !== 'active' && $plan->status !== 'completed') {
+            throw ValidationException::withMessages([
+                'plan' => ['This plan cannot be withdrawn from.'],
+            ]);
+        }
+
+        // Fixed plans are locked until maturity — no early withdrawal support
+        // yet (would need a penalty-rate calculation, deliberately deferred).
+        if ($plan->type === 'fixed' && $plan->is_locked && $plan->status === 'active') {
+            throw ValidationException::withMessages([
+                'plan' => ['Fixed savings plans cannot be withdrawn before maturity.'],
+            ]);
+        }
+
+        $requestedAmount = $request->validated()['amount'] ?? null;
+        $withdrawAmount = $requestedAmount !== null ? (float) $requestedAmount : (float) $plan->saved_amount;
+
+        if ($withdrawAmount > $plan->saved_amount) {
+            throw ValidationException::withMessages([
+                'amount' => ['Withdrawal amount exceeds available balance.'],
+            ]);
+        }
+
+        if ($withdrawAmount <= 0) {
+            throw ValidationException::withMessages([
+                'amount' => ['Nothing available to withdraw.'],
+            ]);
+        }
+
+        DB::transaction(function () use ($request, $user, $plan, $withdrawAmount) {
+            $balanceBefore = $user->ngn_balance;
+            $balanceAfter = $balanceBefore + $withdrawAmount;
+
+            $user->forceFill(['ngn_balance' => $balanceAfter])->save();
+
+            $newSavedAmount = $plan->saved_amount - $withdrawAmount;
+            $plan->forceFill(['saved_amount' => $newSavedAmount])->save();
+
+            if ($newSavedAmount <= 0) {
+                $plan->forceFill([
+                    'status' => 'withdrawn',
+                    'completed_at' => now(),
+                    'auto_debit' => false,
+                ])->save();
+            }
+
+            $category = TransactionCategory::where('slug', 'savings')->first();
+            $txn = Transaction::create([
+                'reference' => 'SAV-' . Str::upper(Str::random(12)),
+                'user_id' => $user->id,
+                'transaction_category_id' => $category?->id,
+                'type' => 'credit',
+                'channel' => 'app',
+                'currency' => 'NGN',
+                'amount' => $withdrawAmount,
+                'fee' => 0,
+                'total_amount' => $withdrawAmount,
+                'ngn_balance_before' => $balanceBefore,
+                'ngn_balance_after' => $balanceAfter,
+                'usd_balance_before' => $user->usd_balance,
+                'usd_balance_after' => $user->usd_balance,
+                'status' => 'successful',
+                'initiated_at' => now(),
+                'completed_at' => now(),
+                'provider' => 'internal_wallet_transfer',
+                'narration' => "Withdrawal from {$plan->title}",
+            ]);
+
+            app(TransactionHashService::class)->chainAndSave($txn);
+
+            ActivityLogger::log(
+                userId: $user->id,
+                action: 'savings_withdrawal',
+                description: "₦{$withdrawAmount} withdrawn from '{$plan->title}'",
+                request: $request,
+                metadata: ['plan_id' => $plan->id, 'amount' => $withdrawAmount],
+            );
+        });
+
+        return response()->json([
+            'message' => 'Withdrawal successful.',
+            'plan' => $plan->fresh(),
+            'new_wallet_balance' => $user->fresh()->ngn_balance,
+        ]);
     }
 
 
