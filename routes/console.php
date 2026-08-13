@@ -12,3 +12,5 @@ Schedule::command('transactions:verify-integrity')->hourly();
 
 Schedule::command('savings:process-target-contributions')->dailyAt('01:00');
 Schedule::command('savings:process-matured-fixed-plans')->dailyAt('01:15');
+
+// scs
