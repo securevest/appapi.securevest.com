@@ -109,6 +109,6 @@ class BankSimulatorService
     {
         $name = trim(($user->first_name ?? '') . ' ' . ($user->last_name ?? ''));
         $name = $name !== '' ? $name : $user->username;
-        return config('app.name') . ' - ' . $name;
+        return $name;
     }
 }
