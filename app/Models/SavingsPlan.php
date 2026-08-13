@@ -11,10 +11,11 @@ class SavingsPlan extends Model
     use HasFactory, SoftDeletes;
 
     protected $fillable = [
-        'user_id', 'type', 'title', 'description', 'icon', 'currency', 'saved_amount',
+        'user_id', 'type', 'title', 'category', 'description', 'icon', 'currency',
+        'saved_amount', 'interest_earned',
         'target_amount', 'target_date', 'frequency', 'contribution_amount',
-        'next_contribution_date', 'auto_debit',
-        'principal_amount', 'interest_rate', 'tenure_days', 'start_date',
+        'next_contribution_date', 'auto_debit', 'custom_deduction_time', 'deduction_time',
+        'principal_amount', 'interest_rate', 'interest_disabled', 'tenure_days', 'start_date',
         'maturity_date', 'early_withdrawal_penalty_rate', 'auto_renew',
         'is_locked', 'status', 'completed_at', 'cancelled_at',
     ];
@@ -23,6 +24,7 @@ class SavingsPlan extends Model
     {
         return [
             'saved_amount' => 'decimal:2',
+            'interest_earned' => 'decimal:2',
             'target_amount' => 'decimal:2',
             'contribution_amount' => 'decimal:2',
             'principal_amount' => 'decimal:2',
@@ -32,8 +34,11 @@ class SavingsPlan extends Model
             'next_contribution_date' => 'date',
             'start_date' => 'date',
             'maturity_date' => 'date',
+            'deduction_time' => 'datetime:H:i',
             'auto_debit' => 'boolean',
+            'custom_deduction_time' => 'boolean',
             'auto_renew' => 'boolean',
+            'interest_disabled' => 'boolean',
             'is_locked' => 'boolean',
             'completed_at' => 'datetime',
             'cancelled_at' => 'datetime',
@@ -47,8 +52,6 @@ class SavingsPlan extends Model
 
     public function getProgressAttribute(): float
     {
-        // Target plans measure progress against target_amount.
-        // Fixed plans measure progress toward maturity_date instead.
         if ($this->type === 'target' && $this->target_amount > 0) {
             return min(1, $this->saved_amount / $this->target_amount);
         }
@@ -59,7 +62,6 @@ class SavingsPlan extends Model
             return $total > 0 ? min(1, max(0, $elapsed / $total)) : 0;
         }
 
-        // Flexi has no fixed "progress" concept — always full/complete
         return 1.0;
     }
 }

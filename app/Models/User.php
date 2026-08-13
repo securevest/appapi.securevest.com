@@ -94,5 +94,10 @@ class User extends Authenticatable
         return $this->hasMany(VirtualAccount::class);
     }
 
+    public function savingsPlans()
+    {
+        return $this->hasMany(SavingsPlan::class);
+    }
+
     
 }

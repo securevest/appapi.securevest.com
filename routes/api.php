@@ -10,9 +10,11 @@ use App\Http\Controllers\Auth\PasswordResetController;
 use App\Http\Controllers\Auth\PinController;
 use App\Http\Controllers\DevToolsController;
 use App\Http\Controllers\KycController;
+use App\Http\Controllers\SavingsController;
 use App\Http\Controllers\TransactionController;
 use App\Http\Controllers\TransferController;
 use Illuminate\Support\Facades\Route;
+
 
 // Every route in this file — authenticated or not — must come from the
 // real mobile app.
@@ -82,7 +84,9 @@ Route::middleware('app.origin')->group(function () {
         Route::middleware(['balance.integrity', 'idempotent'])->group(function () {
             Route::post('transfer/send', [TransferController::class, 'send'])->middleware('throttle:login');
             Route::post('transfer/send-to-user', [TransferController::class, 'sendToUser'])->middleware('throttle:login');
+            Route::post('savings', [SavingsController::class, 'store']);
         });
+
     });
 
 });
