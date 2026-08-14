@@ -6,12 +6,16 @@ use Illuminate\Foundation\Http\FormRequest;
 
 class WithdrawSavingsRequest extends FormRequest
 {
-    public function authorize(): bool { return true; }
+    public function authorize(): bool
+    {
+        return true;
+    }
 
     public function rules(): array
     {
         return [
-            'amount' => ['nullable', 'numeric', 'min:100'], // null = withdraw everything
+            'amount' => ['nullable', 'numeric', 'min:100'],
+            'pin' => ['required', 'digits:4'],
         ];
     }
 }

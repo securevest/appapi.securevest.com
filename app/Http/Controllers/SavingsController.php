@@ -9,6 +9,7 @@ use App\Models\Transaction;
 use App\Models\TransactionCategory;
 use App\Services\ActivityLogger;
 use App\Services\TransactionHashService;
+use App\Traits\VerifiesPin;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
@@ -16,6 +17,9 @@ use Illuminate\Validation\ValidationException;
 
 class SavingsController extends Controller
 {
+
+    use VerifiesPin;
+
     // Placeholder tiered rates for Fixed — mirrors the Flutter-side
     // kFixedSavingsTiers table. Kept server-side too since the client
     // must never be trusted to supply its own rate.
@@ -26,9 +30,7 @@ class SavingsController extends Controller
         ['min' => 365, 'max' => 1000, 'rate' => 18.0],
     ];
 
-    
     private const FLEXI_RATE = 15.0;
-
 
     public function index(Request $request)
     {
@@ -40,11 +42,12 @@ class SavingsController extends Controller
         return response()->json(['plans' => $plans]);
     }
 
-
     public function store(CreateSavingsPlanRequest $request)
     {
         $user = $request->user();
         $data = $request->validated();
+
+        $this->verifyPin($user, $data['pin']);
 
         return match ($data['type']) {
             'fixed' => $this->createFixed($request, $user, $data),
@@ -62,7 +65,6 @@ class SavingsController extends Controller
         }
         return self::FIXED_TIERS[0]['rate'];
     }
-
 
     private function createFixed(Request $request, $user, array $data)
     {
@@ -117,7 +119,6 @@ class SavingsController extends Controller
         return response()->json(['message' => 'Fixed savings plan created.', 'plan' => $plan], 201);
     }
 
-
     private function createTarget($user, array $data)
     {
         $targetAmount = (float) $data['target_amount'];
@@ -161,7 +162,6 @@ class SavingsController extends Controller
 
         return response()->json(['message' => 'Target savings plan created.', 'plan' => $plan], 201);
     }
-
 
     private function createFlexi(Request $request, $user, array $data)
     {
@@ -216,7 +216,6 @@ class SavingsController extends Controller
         return response()->json(['message' => 'Flexi savings plan created.', 'plan' => $plan], 201);
     }
 
-
     private function recordDebit(Request $request, $user, $balanceBefore, $balanceAfter, $amount, $narration, SavingsPlan $plan): void
     {
         $category = TransactionCategory::where('slug', 'savings')->first();
@@ -247,10 +246,13 @@ class SavingsController extends Controller
         app(TransactionHashService::class)->chainAndSave($txn);
     }
 
-
     public function withdraw(WithdrawSavingsRequest $request, SavingsPlan $plan)
     {
+
         $user = $request->user();
+        $data = $request->validated();
+
+        $this->verifyPin($user, $data['pin']);
 
         if ($plan->user_id !== $user->id) {
             abort(403);
@@ -291,7 +293,6 @@ class SavingsController extends Controller
         return $this->executeWithdrawal($request, $user, $plan, $withdrawAmount, "Withdrawal from {$plan->title}");
     }
 
-    
     private function withdrawFixedEarly(Request $request, $user, SavingsPlan $plan)
     {
         // Early withdrawal forfeits all accrued interest — the plan's
@@ -363,7 +364,6 @@ class SavingsController extends Controller
             ]);
         });
     }
-
 
     private function withdrawFlexi(Request $request, $user, SavingsPlan $plan, ?float $requestedAmount)
     {
@@ -456,7 +456,6 @@ class SavingsController extends Controller
             ]);
         });
     }
-
 
     private function executeWithdrawal(Request $request, $user, SavingsPlan $plan, float $withdrawAmount, string $narration)
     {

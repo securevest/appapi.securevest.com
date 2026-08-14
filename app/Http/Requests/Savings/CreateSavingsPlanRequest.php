@@ -12,8 +12,11 @@ class CreateSavingsPlanRequest extends FormRequest
     {
         $type = $this->input('type');
 
+        $pinRule = ['pin' => ['required', 'digits:4']];
+
         return match ($type) {
             'fixed' => [
+                ...$pinRule,
                 'type' => ['required', 'in:fixed'],
                 'title' => ['required', 'string', 'max:100'],
                 'principal_amount' => ['required', 'numeric', 'min:5000'],
@@ -22,6 +25,7 @@ class CreateSavingsPlanRequest extends FormRequest
                 'disable_interest' => ['boolean'],
             ],
             'target' => [
+                ...$pinRule,
                 'type' => ['required', 'in:target'],
                 'title' => ['required', 'string', 'max:100'],
                 'category' => ['nullable', 'string', 'max:50'],
@@ -33,6 +37,7 @@ class CreateSavingsPlanRequest extends FormRequest
                 'deduction_time' => ['nullable', 'date_format:H:i'],
             ],
             'flexi' => [
+                ...$pinRule,
                 'type' => ['required', 'in:flexi'],
                 'title' => ['required', 'string', 'max:100'],
                 'starting_amount' => ['nullable', 'numeric', 'min:0'],
