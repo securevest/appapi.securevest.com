@@ -81,6 +81,8 @@ Route::middleware('app.origin')->group(function () {
         Route::post('account/pin/change', [AccountSecurityController::class, 'changePin'])
             ->middleware('throttle:login');
 
+        Route::get('savings', [SavingsController::class, 'index']);
+
         Route::middleware(['balance.integrity', 'idempotent'])->group(function () {
             Route::post('transfer/send', [TransferController::class, 'send'])->middleware('throttle:login');
             Route::post('transfer/send-to-user', [TransferController::class, 'sendToUser'])->middleware('throttle:login');
