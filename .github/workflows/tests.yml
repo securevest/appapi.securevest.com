@@ -113,7 +113,7 @@ jobs:
 
       - name: Run database migrations on production
         run: |
-          echo "${{ secrets.EB_SSH_PRIVATE_KEY }}" > /tmp/eb_key.pem
+          printf '%s\n' "${{ secrets.EB_SSH_PRIVATE_KEY }}" > /tmp/eb_key.pem
           chmod 600 /tmp/eb_key.pem
           INSTANCE_IP=$(aws ec2 describe-instances \
             --filters "Name=tag:elasticbeanstalk:environment-name,Values=securevest-production" "Name=instance-state-name,Values=running" \
