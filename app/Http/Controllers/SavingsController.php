@@ -262,15 +262,18 @@ class SavingsController extends Controller
             ]);
         }
 
-        // Fixed plans are locked until maturity — no early withdrawal support
-        // yet (would need a penalty-rate calculation, deliberately deferred).
-        if ($plan->type === 'fixed' && $plan->is_locked && $plan->status === 'active') {
-            throw ValidationException::withMessages([
-                'plan' => ['Fixed savings plans cannot be withdrawn before maturity.'],
-            ]);
+        $requestedAmount = $request->validated()['amount'] ?? null;
+        $isEarlyFixedWithdrawal = $plan->type === 'fixed' && $plan->status === 'active';
+
+        if ($isEarlyFixedWithdrawal) {
+            return $this->withdrawFixedEarly($request, $user, $plan);
         }
 
-        $requestedAmount = $request->validated()['amount'] ?? null;
+        if ($plan->type === 'flexi') {
+            return $this->withdrawFlexi($request, $user, $plan, $requestedAmount);
+        }
+
+        // Target and matured/completed Fixed plans — plain withdrawal, no tax adjustment.
         $withdrawAmount = $requestedAmount !== null ? (float) $requestedAmount : (float) $plan->saved_amount;
 
         if ($withdrawAmount > $plan->saved_amount) {
@@ -285,7 +288,179 @@ class SavingsController extends Controller
             ]);
         }
 
-        DB::transaction(function () use ($request, $user, $plan, $withdrawAmount) {
+        return $this->executeWithdrawal($request, $user, $plan, $withdrawAmount, "Withdrawal from {$plan->title}");
+    }
+
+    
+    private function withdrawFixedEarly(Request $request, $user, SavingsPlan $plan)
+    {
+        // Early withdrawal forfeits all accrued interest — the plan's
+        // saved_amount currently only ever holds the principal (interest is
+        // paid out separately at maturity), so this simply returns the
+        // principal minus a 1.5% early-withdrawal penalty.
+        $principal = (float) $plan->saved_amount;
+        $penaltyRate = 0.015; // 1.5%
+        $penalty = round($principal * $penaltyRate, 2);
+        $payout = $principal - $penalty;
+
+        if ($payout <= 0) {
+            throw ValidationException::withMessages([
+                'plan' => ['This plan has no withdrawable balance after penalty.'],
+            ]);
+        }
+
+        return DB::transaction(function () use ($request, $user, $plan, $payout, $penalty, $principal) {
+            $balanceBefore = $user->ngn_balance;
+            $balanceAfter = $balanceBefore + $payout;
+
+            $user->forceFill(['ngn_balance' => $balanceAfter])->save();
+
+            $plan->forceFill([
+                'saved_amount' => 0,
+                'status' => 'withdrawn',
+                'completed_at' => now(),
+            ])->save();
+
+            $category = TransactionCategory::where('slug', 'savings')->first();
+            $txn = Transaction::create([
+                'reference' => 'SAV-' . Str::upper(Str::random(12)),
+                'user_id' => $user->id,
+                'transaction_category_id' => $category?->id,
+                'type' => 'credit',
+                'channel' => 'app',
+                'currency' => 'NGN',
+                'amount' => $payout,
+                'fee' => $penalty,
+                'total_amount' => $payout,
+                'ngn_balance_before' => $balanceBefore,
+                'ngn_balance_after' => $balanceAfter,
+                'usd_balance_before' => $user->usd_balance,
+                'usd_balance_after' => $user->usd_balance,
+                'status' => 'successful',
+                'initiated_at' => now(),
+                'completed_at' => now(),
+                'provider' => 'internal_wallet_transfer',
+                'narration' => "Early withdrawal from {$plan->title} (interest forfeited, 1.5% penalty)",
+            ]);
+
+            app(TransactionHashService::class)->chainAndSave($txn);
+
+            ActivityLogger::log(
+                userId: $user->id,
+                action: 'savings_early_withdrawal',
+                description: "Early Fixed withdrawal: ₦{$payout} paid out (principal ₦{$principal}, penalty ₦{$penalty}), interest forfeited",
+                request: $request,
+                metadata: ['plan_id' => $plan->id, 'principal' => $principal, 'penalty' => $penalty, 'payout' => $payout],
+            );
+
+            return response()->json([
+                'message' => 'Plan withdrawn early. Interest was forfeited and a 1.5% penalty applied.',
+                'plan' => $plan->fresh(),
+                'principal' => $principal,
+                'penalty' => $penalty,
+                'payout' => $payout,
+                'new_wallet_balance' => $user->fresh()->ngn_balance,
+            ]);
+        });
+    }
+
+
+    private function withdrawFlexi(Request $request, $user, SavingsPlan $plan, ?float $requestedAmount)
+    {
+        $withdrawAmount = $requestedAmount !== null ? $requestedAmount : (float) $plan->saved_amount;
+
+        if ($withdrawAmount > $plan->saved_amount) {
+            throw ValidationException::withMessages([
+                'amount' => ['Withdrawal amount exceeds available balance.'],
+            ]);
+        }
+
+        if ($withdrawAmount <= 0) {
+            throw ValidationException::withMessages([
+                'amount' => ['Nothing available to withdraw.'],
+            ]);
+        }
+
+        // Determine how much of this withdrawal is interest vs. principal.
+        // interest_earned tracks total interest ever accrued on the plan —
+        // withdrawing up to that amount is treated as withdrawing interest
+        // first; anything beyond is principal.
+        $interestAvailable = min((float) $plan->interest_earned, $withdrawAmount);
+        $interestPortion = $interestAvailable;
+        $principalPortion = $withdrawAmount - $interestPortion;
+
+        $tax = $plan->interest_disabled ? 0.0 : round($interestPortion * 0.10, 2);
+        $payout = $withdrawAmount - $tax;
+
+        return DB::transaction(function () use ($request, $user, $plan, $withdrawAmount, $interestPortion, $tax, $payout) {
+            $balanceBefore = $user->ngn_balance;
+            $balanceAfter = $balanceBefore + $payout;
+
+            $user->forceFill(['ngn_balance' => $balanceAfter])->save();
+
+            $newSavedAmount = $plan->saved_amount - $withdrawAmount;
+            $newInterestEarned = max(0, $plan->interest_earned - $interestPortion);
+
+            $plan->forceFill([
+                'saved_amount' => $newSavedAmount,
+                'interest_earned' => $newInterestEarned,
+            ])->save();
+
+            if ($newSavedAmount <= 0) {
+                $plan->forceFill([
+                    'status' => 'withdrawn',
+                    'completed_at' => now(),
+                    'auto_debit' => false,
+                ])->save();
+            }
+
+            $category = TransactionCategory::where('slug', 'savings')->first();
+            $txn = Transaction::create([
+                'reference' => 'SAV-' . Str::upper(Str::random(12)),
+                'user_id' => $user->id,
+                'transaction_category_id' => $category?->id,
+                'type' => 'credit',
+                'channel' => 'app',
+                'currency' => 'NGN',
+                'amount' => $payout,
+                'fee' => $tax,
+                'total_amount' => $payout,
+                'ngn_balance_before' => $balanceBefore,
+                'ngn_balance_after' => $balanceAfter,
+                'usd_balance_before' => $user->usd_balance,
+                'usd_balance_after' => $user->usd_balance,
+                'status' => 'successful',
+                'initiated_at' => now(),
+                'completed_at' => now(),
+                'provider' => 'internal_wallet_transfer',
+                'narration' => "Withdrawal from {$plan->title}" . ($tax > 0 ? " (₦{$tax} withholding tax on interest)" : ''),
+            ]);
+
+            app(TransactionHashService::class)->chainAndSave($txn);
+
+            ActivityLogger::log(
+                userId: $user->id,
+                action: 'savings_withdrawal',
+                description: "₦{$withdrawAmount} withdrawn from '{$plan->title}' (₦{$interestPortion} interest, ₦{$tax} tax withheld)",
+                request: $request,
+                metadata: ['plan_id' => $plan->id, 'amount' => $withdrawAmount, 'interest_portion' => $interestPortion, 'tax' => $tax],
+            );
+
+            return response()->json([
+                'message' => 'Withdrawal successful.',
+                'plan' => $plan->fresh(),
+                'withdrawn' => $withdrawAmount,
+                'tax_withheld' => $tax,
+                'payout' => $payout,
+                'new_wallet_balance' => $user->fresh()->ngn_balance,
+            ]);
+        });
+    }
+
+
+    private function executeWithdrawal(Request $request, $user, SavingsPlan $plan, float $withdrawAmount, string $narration)
+    {
+        return DB::transaction(function () use ($request, $user, $plan, $withdrawAmount, $narration) {
             $balanceBefore = $user->ngn_balance;
             $balanceAfter = $balanceBefore + $withdrawAmount;
 
@@ -321,7 +496,7 @@ class SavingsController extends Controller
                 'initiated_at' => now(),
                 'completed_at' => now(),
                 'provider' => 'internal_wallet_transfer',
-                'narration' => "Withdrawal from {$plan->title}",
+                'narration' => $narration,
             ]);
 
             app(TransactionHashService::class)->chainAndSave($txn);
@@ -333,13 +508,13 @@ class SavingsController extends Controller
                 request: $request,
                 metadata: ['plan_id' => $plan->id, 'amount' => $withdrawAmount],
             );
-        });
 
-        return response()->json([
-            'message' => 'Withdrawal successful.',
-            'plan' => $plan->fresh(),
-            'new_wallet_balance' => $user->fresh()->ngn_balance,
-        ]);
+            return response()->json([
+                'message' => 'Withdrawal successful.',
+                'plan' => $plan->fresh(),
+                'new_wallet_balance' => $user->fresh()->ngn_balance,
+            ]);
+        });
     }
 
 
