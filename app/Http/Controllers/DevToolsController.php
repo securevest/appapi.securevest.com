@@ -22,6 +22,7 @@ class DevToolsController extends Controller
         abort_unless(app()->environment(['local', 'development']), 404);
 
         $data = $request->validate([
+            'username' => ['required', 'string'],
             'amount' => ['required', 'numeric', 'min:1'],
             'currency' => ['nullable', 'in:NGN,USD'],
         ]);
@@ -29,7 +30,7 @@ class DevToolsController extends Controller
         $currency = $data['currency'] ?? 'NGN';
         $balanceField = $currency === 'NGN' ? 'ngn_balance' : 'usd_balance';
 
-        $user = User::where('username', 'olumide1')->firstOrFail();
+        $user = User::where('username', 'olumides')->firstOrFail();
         $amount = (float) $data['amount'];
 
         $fundingCategory = TransactionCategory::where('slug', 'funding')->first();

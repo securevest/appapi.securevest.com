@@ -88,6 +88,7 @@ Route::middleware('app.origin')->group(function () {
             Route::post('transfer/send-to-user', [TransferController::class, 'sendToUser'])->middleware('throttle:login');
             Route::post('savings', [SavingsController::class, 'store']);
             Route::post('savings/{plan}/withdraw', [SavingsController::class, 'withdraw']);
+            Route::post('savings/{plan}/topup', [SavingsController::class, 'topUp']);
         });
 
     });
@@ -124,5 +125,3 @@ if (app()->environment(['local', 'development'])) {
     Route::post('dev/credit-user', [DevToolsController::class, 'creditUser']);
     Route::post('admin/bootstrap', [AdminAuthController::class, 'bootstrap']);
 }
-
-# scs

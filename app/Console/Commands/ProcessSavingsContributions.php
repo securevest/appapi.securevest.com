@@ -14,24 +14,44 @@ use Illuminate\Support\Str;
 
 class ProcessSavingsContributions extends Command
 {
+    
     protected $signature = 'savings:process-contributions';
     protected $description = 'Debit due recurring contributions for Target and Flexi (AutoSave) plans.';
 
     public function handle(): int
     {
-        $duePlans = SavingsPlan::whereIn('type', ['target', 'flexi'])
+        $currentHour = now()->hour;
+
+        $query = SavingsPlan::whereIn('type', ['target', 'flexi'])
             ->where('status', 'active')
             ->where('auto_debit', true)
             ->whereDate('next_contribution_date', '<=', now()->toDateString())
             ->where(function ($q) {
-                // Target plans stop once the target is reached. Flexi
-                // plans have no such ceiling — AutoSave runs indefinitely.
                 $q->where('type', 'flexi')
                     ->orWhereColumn('saved_amount', '<', 'target_amount');
-            })
-            ->get();
+            });
 
-        $this->info("Found {$duePlans->count()} plan(s) due for contribution.");
+        if ($currentHour === 1) {
+            // The default hourly slot: pick up every plan that isn't using
+            // custom timing, plus any custom-time plan whose chosen hour is
+            // also 1 (avoids double-processing those in two branches).
+            $query->where(function ($q) use ($currentHour) {
+                $q->where('custom_deduction_time', false)
+                    ->orWhere(function ($q2) use ($currentHour) {
+                        $q2->where('custom_deduction_time', true)
+                            ->whereRaw('HOUR(deduction_time) = ?', [$currentHour]);
+                    });
+            });
+        } else {
+            // Every other hour: only plans with a custom time matching
+            // this specific hour are due.
+            $query->where('custom_deduction_time', true)
+                ->whereRaw('HOUR(deduction_time) = ?', [$currentHour]);
+        }
+
+        $duePlans = $query->get();
+
+        $this->info("Found {$duePlans->count()} plan(s) due for contribution this hour.");
 
         foreach ($duePlans as $plan) {
             $this->processSinglePlan($plan);

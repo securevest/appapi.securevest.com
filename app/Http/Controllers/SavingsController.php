@@ -3,6 +3,7 @@
 namespace App\Http\Controllers;
 
 use App\Http\Requests\Savings\CreateSavingsPlanRequest;
+use App\Http\Requests\Savings\TopUpSavingsRequest;
 use App\Http\Requests\Savings\WithdrawSavingsRequest;
 use App\Models\SavingsPlan;
 use App\Models\Transaction;
@@ -14,6 +15,7 @@ use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
 use Illuminate\Validation\ValidationException;
+
 
 class SavingsController extends Controller
 {
@@ -165,11 +167,11 @@ class SavingsController extends Controller
 
     private function createFlexi(Request $request, $user, array $data)
     {
-        $startingAmount = (float) ($data['starting_amount'] ?? 0);
+        $startingAmount = (float) $data['starting_amount'];
         $halal = (bool) ($data['halal_option'] ?? false);
         $autoSaveEnabled = (bool) ($data['auto_save_enabled'] ?? false);
 
-        if ($startingAmount > 0 && $user->ngn_balance < $startingAmount) {
+        if ($user->ngn_balance < $startingAmount) {
             throw ValidationException::withMessages([
                 'starting_amount' => ['Insufficient wallet balance.'],
             ]);
@@ -179,9 +181,7 @@ class SavingsController extends Controller
             $balanceBefore = $user->ngn_balance;
             $balanceAfter = $balanceBefore - $startingAmount;
 
-            if ($startingAmount > 0) {
-                $user->forceFill(['ngn_balance' => $balanceAfter])->save();
-            }
+            $user->forceFill(['ngn_balance' => $balanceAfter])->save();
 
             $plan = SavingsPlan::create([
                 'user_id' => $user->id,
@@ -198,9 +198,7 @@ class SavingsController extends Controller
                 'status' => 'active',
             ]);
 
-            if ($startingAmount > 0) {
-                $this->recordDebit($request, $user, $balanceBefore, $balanceAfter, $startingAmount, "Flexi savings: {$data['title']}", $plan);
-            }
+            $this->recordDebit($request, $user, $balanceBefore, $balanceAfter, $startingAmount, "Flexi savings: {$data['title']}", $plan);
 
             return $plan;
         });
@@ -510,6 +508,99 @@ class SavingsController extends Controller
 
             return response()->json([
                 'message' => 'Withdrawal successful.',
+                'plan' => $plan->fresh(),
+                'new_wallet_balance' => $user->fresh()->ngn_balance,
+            ]);
+        });
+    }
+
+    public function topUp(TopUpSavingsRequest $request, SavingsPlan $plan)
+    {
+        $user = $request->user();
+        $data = $request->validated();
+
+        $this->verifyPin($user, $data['pin']);
+
+        if ($plan->user_id !== $user->id) {
+            abort(403);
+        }
+
+        if ($plan->status !== 'active') {
+            throw ValidationException::withMessages([
+                'plan' => ['This plan cannot be topped up.'],
+            ]);
+        }
+
+        // Fixed plans are a locked lump sum for a fixed tenure — topping up
+        // mid-cycle would break the interest calculation, so it's not allowed.
+        // Only Target and Flexi support manual top-ups.
+        if ($plan->type === 'fixed') {
+            throw ValidationException::withMessages([
+                'plan' => ['Fixed savings plans cannot be topped up. Consider creating a new plan instead.'],
+            ]);
+        }
+
+        $amount = (float) $data['amount'];
+
+        if ($user->ngn_balance < $amount) {
+            throw ValidationException::withMessages([
+                'amount' => ['Insufficient wallet balance.'],
+            ]);
+        }
+
+        return DB::transaction(function () use ($request, $user, $plan, $amount) {
+            $balanceBefore = $user->ngn_balance;
+            $balanceAfter = $balanceBefore - $amount;
+
+            $user->forceFill(['ngn_balance' => $balanceAfter])->save();
+
+            $newSavedAmount = $plan->saved_amount + $amount;
+            $plan->forceFill(['saved_amount' => $newSavedAmount])->save();
+
+            // Target plans that hit their goal via a manual top-up should
+            // complete the same way a scheduled contribution would.
+            if ($plan->type === 'target' && $newSavedAmount >= $plan->target_amount) {
+                $plan->forceFill([
+                    'status' => 'completed',
+                    'completed_at' => now(),
+                    'auto_debit' => false,
+                ])->save();
+            }
+
+            $category = TransactionCategory::where('slug', 'savings')->first();
+            $txn = Transaction::create([
+                'reference' => 'SAV-' . Str::upper(Str::random(12)),
+                'user_id' => $user->id,
+                'transaction_category_id' => $category?->id,
+                'type' => 'debit',
+                'channel' => 'app',
+                'currency' => 'NGN',
+                'amount' => $amount,
+                'fee' => 0,
+                'total_amount' => $amount,
+                'ngn_balance_before' => $balanceBefore,
+                'ngn_balance_after' => $balanceAfter,
+                'usd_balance_before' => $user->usd_balance,
+                'usd_balance_after' => $user->usd_balance,
+                'status' => 'successful',
+                'initiated_at' => now(),
+                'completed_at' => now(),
+                'provider' => 'internal_wallet_transfer',
+                'narration' => "Top-up: {$plan->title}",
+            ]);
+
+            app(TransactionHashService::class)->chainAndSave($txn);
+
+            ActivityLogger::log(
+                userId: $user->id,
+                action: 'savings_topup',
+                description: "₦{$amount} manually added to '{$plan->title}'",
+                request: $request,
+                metadata: ['plan_id' => $plan->id, 'amount' => $amount, 'new_saved_amount' => $newSavedAmount],
+            );
+
+            return response()->json([
+                'message' => 'Top-up successful.',
                 'plan' => $plan->fresh(),
                 'new_wallet_balance' => $user->fresh()->ngn_balance,
             ]);
