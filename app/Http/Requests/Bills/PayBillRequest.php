@@ -28,7 +28,7 @@ class PayBillRequest extends FormRequest
                 'provider' => ['required', 'string'],
                 'recipient' => ['required', 'string', 'digits:11'],
                 'plan_name' => ['required', 'string'],
-                'amount' => ['required', 'numeric', 'min:100'],
+                'amount' => ['required', 'numeric', 'min:1'],
                 'pin' => ['required', 'digits:4'],
             ],
             'electricity' => [
