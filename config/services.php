@@ -35,4 +35,9 @@ return [
         ],
     ],
 
+    'datastation' => [
+        'base_url' => env('DATASTATION_BASE_URL', 'https://datastationapi.com/api'),
+        'token' => env('DATASTATION_TOKEN'),
+    ],
+
 ];

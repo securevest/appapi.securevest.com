@@ -13,3 +13,6 @@ Schedule::command('transactions:verify-integrity')->hourly();
 Schedule::command('savings:process-contributions')->hourly();
 Schedule::command('savings:process-matured-fixed-plans')->dailyAt('01:15');
 Schedule::command('savings:accrue-flexi-interest')->dailyAt('00:30');
+Schedule::command('bills:resolve-pending')->everyFiveMinutes();
+
+// 9|Tu7fz7hayMvHuFUcQ9c4DmqiltiAFhOBlbY4Tfr4440ccc0c

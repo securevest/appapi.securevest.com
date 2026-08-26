@@ -9,6 +9,7 @@ use App\Models\SavingsPlan;
 use App\Models\Transaction;
 use App\Models\TransactionCategory;
 use App\Services\ActivityLogger;
+use App\Services\SavingsSettingsService;
 use App\Services\TransactionHashService;
 use App\Traits\VerifiesPin;
 use Illuminate\Http\Request;
@@ -22,17 +23,7 @@ class SavingsController extends Controller
 
     use VerifiesPin;
 
-    // Placeholder tiered rates for Fixed — mirrors the Flutter-side
-    // kFixedSavingsTiers table. Kept server-side too since the client
-    // must never be trusted to supply its own rate.
-    private const FIXED_TIERS = [
-        ['min' => 7, 'max' => 60, 'rate' => 15.0],
-        ['min' => 61, 'max' => 180, 'rate' => 16.0],
-        ['min' => 181, 'max' => 364, 'rate' => 17.0],
-        ['min' => 365, 'max' => 1000, 'rate' => 18.0],
-    ];
-
-    private const FLEXI_RATE = 15.0;
+    public function __construct(private SavingsSettingsService $settings) {}
 
     public function index(Request $request)
     {
@@ -60,12 +51,19 @@ class SavingsController extends Controller
 
     private function rateForTenure(int $days): float
     {
-        foreach (self::FIXED_TIERS as $tier) {
-            if ($days >= $tier['min'] && $days <= $tier['max']) {
-                return $tier['rate'];
-            }
+        if ($days >= 7 && $days <= 60) {
+            return $this->settings->get('fixed_tier_1_rate', 15.0);
         }
-        return self::FIXED_TIERS[0]['rate'];
+        if ($days >= 61 && $days <= 180) {
+            return $this->settings->get('fixed_tier_2_rate', 16.0);
+        }
+        if ($days >= 181 && $days <= 364) {
+            return $this->settings->get('fixed_tier_3_rate', 17.0);
+        }
+        if ($days >= 365 && $days <= 1000) {
+            return $this->settings->get('fixed_tier_4_rate', 18.0);
+        }
+        return $this->settings->get('fixed_tier_1_rate', 15.0);
     }
 
     private function createFixed(Request $request, $user, array $data)
@@ -189,7 +187,7 @@ class SavingsController extends Controller
                 'title' => $data['title'],
                 'currency' => 'NGN',
                 'saved_amount' => $startingAmount,
-                'interest_rate' => self::FLEXI_RATE,
+                'interest_rate' => $this->settings->get('flexi_interest_rate', 15.0),
                 'interest_disabled' => $halal,
                 'frequency' => $autoSaveEnabled ? ($data['auto_save_frequency'] ?? null) : null,
                 'contribution_amount' => $autoSaveEnabled ? ($data['auto_save_amount'] ?? null) : null,
@@ -298,7 +296,7 @@ class SavingsController extends Controller
         // paid out separately at maturity), so this simply returns the
         // principal minus a 1.5% early-withdrawal penalty.
         $principal = (float) $plan->saved_amount;
-        $penaltyRate = 0.015; // 1.5%
+        $penaltyRate = $this->settings->get('fixed_early_withdrawal_penalty_rate', 1.5) / 100;
         $penalty = round($principal * $penaltyRate, 2);
         $payout = $principal - $penalty;
 
@@ -387,7 +385,8 @@ class SavingsController extends Controller
         $interestPortion = $interestAvailable;
         $principalPortion = $withdrawAmount - $interestPortion;
 
-        $tax = $plan->interest_disabled ? 0.0 : round($interestPortion * 0.10, 2);
+        $taxRate = $this->settings->get('withholding_tax_rate', 10.0) / 100;
+        $tax = $plan->interest_disabled ? 0.0 : round($interestPortion * $taxRate, 2);
         $payout = $withdrawAmount - $tax;
 
         return DB::transaction(function () use ($request, $user, $plan, $withdrawAmount, $interestPortion, $tax, $payout) {

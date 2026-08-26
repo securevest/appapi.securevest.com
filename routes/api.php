@@ -2,12 +2,15 @@
 
 use App\Http\Controllers\AccountSecurityController;
 use App\Http\Controllers\Admin\AdminAuthController;
+use App\Http\Controllers\Admin\AdminBillProvidersController;
 use App\Http\Controllers\Admin\AdminManagementController;
+use App\Http\Controllers\Admin\AdminSavingsSettingsController;
 use App\Http\Controllers\Admin\AdminUserController;
 use App\Http\Controllers\Auth\AuthController;
 use App\Http\Controllers\Auth\OtpController;
 use App\Http\Controllers\Auth\PasswordResetController;
 use App\Http\Controllers\Auth\PinController;
+use App\Http\Controllers\BillsController;
 use App\Http\Controllers\DevToolsController;
 use App\Http\Controllers\KycController;
 use App\Http\Controllers\SavingsController;
@@ -81,6 +84,8 @@ Route::middleware('app.origin')->group(function () {
         Route::post('account/pin/change', [AccountSecurityController::class, 'changePin'])
             ->middleware('throttle:login');
 
+        Route::get('bills/catalog', [BillsController::class, 'catalog']);
+
         Route::get('savings', [SavingsController::class, 'index']);
 
         Route::middleware(['balance.integrity', 'idempotent'])->group(function () {
@@ -89,6 +94,7 @@ Route::middleware('app.origin')->group(function () {
             Route::post('savings', [SavingsController::class, 'store']);
             Route::post('savings/{plan}/withdraw', [SavingsController::class, 'withdraw']);
             Route::post('savings/{plan}/topup', [SavingsController::class, 'topUp']);
+            Route::post('bills/pay', [BillsController::class, 'pay']);
         });
 
     });
@@ -111,11 +117,25 @@ Route::prefix('admin')->group(function () {
         Route::post('users/{user}/unlock', [AdminUserController::class, 'unlock']);
         Route::post('users/{user}/deactivate', [AdminUserController::class, 'deactivate']);
 
+        // 7|sCvLhotliITJVVvwFQCMepCAzIdl916FXrAfDqiA5c7455c5
+        
         Route::middleware('is.super_admin')->group(function () {
             Route::get('admins', [AdminManagementController::class, 'index']);
             Route::post('admins', [AdminManagementController::class, 'store']);
             Route::post('admins/{admin}/deactivate', [AdminManagementController::class, 'deactivate']);
+            
+            Route::get('savings-settings', [AdminSavingsSettingsController::class, 'index']);
+            Route::put('savings-settings/{key}', [AdminSavingsSettingsController::class, 'update']);
+
+            Route::get('bill-providers', [AdminBillProvidersController::class, 'index']);
+            Route::post('bill-providers', [AdminBillProvidersController::class, 'store']);
+            Route::put('bill-providers/{provider}', [AdminBillProvidersController::class, 'update']);
+            Route::delete('bill-providers/{provider}', [AdminBillProvidersController::class, 'destroy']);
+            Route::post('bill-providers/{provider}/plans', [AdminBillProvidersController::class, 'storePlan']);
+            Route::put('bill-plans/{plan}', [AdminBillProvidersController::class, 'updatePlan']);
+            Route::delete('bill-plans/{plan}', [AdminBillProvidersController::class, 'destroyPlan']);
         });
+
     });
 
 });

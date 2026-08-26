@@ -6,6 +6,7 @@ use App\Models\SavingsPlan;
 use App\Models\Transaction;
 use App\Models\TransactionCategory;
 use App\Services\ActivityLogger;
+use App\Services\SavingsSettingsService;
 use App\Services\TransactionHashService;
 use Illuminate\Console\Command;
 use Illuminate\Support\Facades\DB;
@@ -17,7 +18,7 @@ class ProcessMaturedFixedPlans extends Command
     protected $signature = 'savings:process-matured-fixed-plans';
     protected $description = 'Credit principal + interest back to wallet for Fixed savings plans that have reached maturity.';
 
-    public function handle(): int
+    public function handle(SavingsSettingsService $settings): int
     {
         $maturedPlans = SavingsPlan::where('type', 'fixed')
             ->where('status', 'active')
@@ -27,20 +28,22 @@ class ProcessMaturedFixedPlans extends Command
         $this->info("Found {$maturedPlans->count()} matured Fixed plan(s).");
 
         foreach ($maturedPlans as $plan) {
-            $this->processSinglePlan($plan);
+            $this->processSinglePlan($plan, $settings);
         }
 
         return self::SUCCESS;
     }
 
-    private function processSinglePlan(SavingsPlan $plan): void
+    private function processSinglePlan(SavingsPlan $plan, SavingsSettingsService $settings): void
     {
         $principal = (float) $plan->principal_amount;
         $rate = $plan->interest_disabled ? 0.0 : (float) $plan->interest_rate;
         $tenureDays = (int) $plan->tenure_days;
 
+        $taxRate = $settings->get('withholding_tax_rate', 10.0) / 100;
+
         $interestBeforeTax = $principal * ($rate / 100) * ($tenureDays / 365);
-        $withholdingTax = $plan->interest_disabled ? 0.0 : $interestBeforeTax * 0.10;
+        $withholdingTax = $plan->interest_disabled ? 0.0 : $interestBeforeTax * $taxRate;
         $interestAfterTax = $interestBeforeTax - $withholdingTax;
         $totalPayout = $principal + $interestAfterTax;
 

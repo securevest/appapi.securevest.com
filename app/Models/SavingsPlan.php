@@ -6,6 +6,83 @@ use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\SoftDeletes;
 
+/**
+ * @property int $id
+ * @property int $user_id
+ * @property string $type
+ * @property string $title
+ * @property string|null $category
+ * @property string|null $description
+ * @property string|null $icon
+ * @property string $currency
+ * @property numeric $saved_amount
+ * @property numeric $interest_earned
+ * @property numeric|null $target_amount
+ * @property \Illuminate\Support\Carbon|null $target_date
+ * @property string|null $frequency
+ * @property numeric|null $contribution_amount
+ * @property \Illuminate\Support\Carbon|null $next_contribution_date
+ * @property bool $auto_debit
+ * @property bool $custom_deduction_time
+ * @property \Illuminate\Support\Carbon|null $deduction_time
+ * @property numeric|null $principal_amount
+ * @property numeric|null $interest_rate
+ * @property bool $interest_disabled
+ * @property int|null $tenure_days
+ * @property \Illuminate\Support\Carbon|null $start_date
+ * @property \Illuminate\Support\Carbon|null $maturity_date
+ * @property numeric|null $early_withdrawal_penalty_rate
+ * @property bool $auto_renew
+ * @property bool $is_locked
+ * @property string $status
+ * @property \Illuminate\Support\Carbon|null $completed_at
+ * @property \Illuminate\Support\Carbon|null $cancelled_at
+ * @property \Illuminate\Support\Carbon|null $created_at
+ * @property \Illuminate\Support\Carbon|null $updated_at
+ * @property \Illuminate\Support\Carbon|null $deleted_at
+ * @property-read float $progress
+ * @property-read \App\Models\User|null $user
+ * @method static \Illuminate\Database\Eloquent\Builder<static>|SavingsPlan newModelQuery()
+ * @method static \Illuminate\Database\Eloquent\Builder<static>|SavingsPlan newQuery()
+ * @method static \Illuminate\Database\Eloquent\Builder<static>|SavingsPlan onlyTrashed()
+ * @method static \Illuminate\Database\Eloquent\Builder<static>|SavingsPlan query()
+ * @method static \Illuminate\Database\Eloquent\Builder<static>|SavingsPlan whereAutoDebit($value)
+ * @method static \Illuminate\Database\Eloquent\Builder<static>|SavingsPlan whereAutoRenew($value)
+ * @method static \Illuminate\Database\Eloquent\Builder<static>|SavingsPlan whereCancelledAt($value)
+ * @method static \Illuminate\Database\Eloquent\Builder<static>|SavingsPlan whereCategory($value)
+ * @method static \Illuminate\Database\Eloquent\Builder<static>|SavingsPlan whereCompletedAt($value)
+ * @method static \Illuminate\Database\Eloquent\Builder<static>|SavingsPlan whereContributionAmount($value)
+ * @method static \Illuminate\Database\Eloquent\Builder<static>|SavingsPlan whereCreatedAt($value)
+ * @method static \Illuminate\Database\Eloquent\Builder<static>|SavingsPlan whereCurrency($value)
+ * @method static \Illuminate\Database\Eloquent\Builder<static>|SavingsPlan whereCustomDeductionTime($value)
+ * @method static \Illuminate\Database\Eloquent\Builder<static>|SavingsPlan whereDeductionTime($value)
+ * @method static \Illuminate\Database\Eloquent\Builder<static>|SavingsPlan whereDeletedAt($value)
+ * @method static \Illuminate\Database\Eloquent\Builder<static>|SavingsPlan whereDescription($value)
+ * @method static \Illuminate\Database\Eloquent\Builder<static>|SavingsPlan whereEarlyWithdrawalPenaltyRate($value)
+ * @method static \Illuminate\Database\Eloquent\Builder<static>|SavingsPlan whereFrequency($value)
+ * @method static \Illuminate\Database\Eloquent\Builder<static>|SavingsPlan whereIcon($value)
+ * @method static \Illuminate\Database\Eloquent\Builder<static>|SavingsPlan whereId($value)
+ * @method static \Illuminate\Database\Eloquent\Builder<static>|SavingsPlan whereInterestDisabled($value)
+ * @method static \Illuminate\Database\Eloquent\Builder<static>|SavingsPlan whereInterestEarned($value)
+ * @method static \Illuminate\Database\Eloquent\Builder<static>|SavingsPlan whereInterestRate($value)
+ * @method static \Illuminate\Database\Eloquent\Builder<static>|SavingsPlan whereIsLocked($value)
+ * @method static \Illuminate\Database\Eloquent\Builder<static>|SavingsPlan whereMaturityDate($value)
+ * @method static \Illuminate\Database\Eloquent\Builder<static>|SavingsPlan whereNextContributionDate($value)
+ * @method static \Illuminate\Database\Eloquent\Builder<static>|SavingsPlan wherePrincipalAmount($value)
+ * @method static \Illuminate\Database\Eloquent\Builder<static>|SavingsPlan whereSavedAmount($value)
+ * @method static \Illuminate\Database\Eloquent\Builder<static>|SavingsPlan whereStartDate($value)
+ * @method static \Illuminate\Database\Eloquent\Builder<static>|SavingsPlan whereStatus($value)
+ * @method static \Illuminate\Database\Eloquent\Builder<static>|SavingsPlan whereTargetAmount($value)
+ * @method static \Illuminate\Database\Eloquent\Builder<static>|SavingsPlan whereTargetDate($value)
+ * @method static \Illuminate\Database\Eloquent\Builder<static>|SavingsPlan whereTenureDays($value)
+ * @method static \Illuminate\Database\Eloquent\Builder<static>|SavingsPlan whereTitle($value)
+ * @method static \Illuminate\Database\Eloquent\Builder<static>|SavingsPlan whereType($value)
+ * @method static \Illuminate\Database\Eloquent\Builder<static>|SavingsPlan whereUpdatedAt($value)
+ * @method static \Illuminate\Database\Eloquent\Builder<static>|SavingsPlan whereUserId($value)
+ * @method static \Illuminate\Database\Eloquent\Builder<static>|SavingsPlan withTrashed(bool $withTrashed = true)
+ * @method static \Illuminate\Database\Eloquent\Builder<static>|SavingsPlan withoutTrashed()
+ * @mixin \Eloquent
+ */
 class SavingsPlan extends Model
 {
     use HasFactory, SoftDeletes;

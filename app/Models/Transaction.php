@@ -5,6 +5,85 @@ namespace App\Models;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
 
+/**
+ * @property int $id
+ * @property string $reference
+ * @property int $user_id
+ * @property int|null $transaction_category_id
+ * @property int|null $merchant_id
+ * @property int|null $beneficiary_id
+ * @property int|null $recipient_user_id
+ * @property int|null $sender_user_id
+ * @property string $type
+ * @property string $channel
+ * @property string $currency
+ * @property numeric $amount
+ * @property numeric $fee
+ * @property numeric $total_amount
+ * @property numeric $ngn_balance_before
+ * @property numeric $ngn_balance_after
+ * @property numeric $usd_balance_before
+ * @property numeric $usd_balance_after
+ * @property string $status
+ * @property string|null $failure_reason
+ * @property \Illuminate\Support\Carbon $initiated_at
+ * @property \Illuminate\Support\Carbon|null $completed_at
+ * @property string|null $provider
+ * @property string|null $provider_reference
+ * @property array<array-key, mixed>|null $provider_response
+ * @property string|null $previous_hash
+ * @property string|null $hash
+ * @property string|null $narration
+ * @property string|null $ip_address
+ * @property int|null $device_id
+ * @property array<array-key, mixed>|null $metadata
+ * @property \Illuminate\Support\Carbon|null $created_at
+ * @property \Illuminate\Support\Carbon|null $updated_at
+ * @property-read \App\Models\Beneficiary|null $beneficiary
+ * @property-read \App\Models\TransactionCategory|null $category
+ * @property-read \App\Models\Device|null $device
+ * @property-read \App\Models\Merchant|null $merchant
+ * @property-read \App\Models\User|null $recipientUser
+ * @property-read \App\Models\User|null $senderUser
+ * @property-read \App\Models\User|null $user
+ * @method static \Illuminate\Database\Eloquent\Builder<static>|Transaction newModelQuery()
+ * @method static \Illuminate\Database\Eloquent\Builder<static>|Transaction newQuery()
+ * @method static \Illuminate\Database\Eloquent\Builder<static>|Transaction query()
+ * @method static \Illuminate\Database\Eloquent\Builder<static>|Transaction whereAmount($value)
+ * @method static \Illuminate\Database\Eloquent\Builder<static>|Transaction whereBeneficiaryId($value)
+ * @method static \Illuminate\Database\Eloquent\Builder<static>|Transaction whereChannel($value)
+ * @method static \Illuminate\Database\Eloquent\Builder<static>|Transaction whereCompletedAt($value)
+ * @method static \Illuminate\Database\Eloquent\Builder<static>|Transaction whereCreatedAt($value)
+ * @method static \Illuminate\Database\Eloquent\Builder<static>|Transaction whereCurrency($value)
+ * @method static \Illuminate\Database\Eloquent\Builder<static>|Transaction whereDeviceId($value)
+ * @method static \Illuminate\Database\Eloquent\Builder<static>|Transaction whereFailureReason($value)
+ * @method static \Illuminate\Database\Eloquent\Builder<static>|Transaction whereFee($value)
+ * @method static \Illuminate\Database\Eloquent\Builder<static>|Transaction whereHash($value)
+ * @method static \Illuminate\Database\Eloquent\Builder<static>|Transaction whereId($value)
+ * @method static \Illuminate\Database\Eloquent\Builder<static>|Transaction whereInitiatedAt($value)
+ * @method static \Illuminate\Database\Eloquent\Builder<static>|Transaction whereIpAddress($value)
+ * @method static \Illuminate\Database\Eloquent\Builder<static>|Transaction whereMerchantId($value)
+ * @method static \Illuminate\Database\Eloquent\Builder<static>|Transaction whereMetadata($value)
+ * @method static \Illuminate\Database\Eloquent\Builder<static>|Transaction whereNarration($value)
+ * @method static \Illuminate\Database\Eloquent\Builder<static>|Transaction whereNgnBalanceAfter($value)
+ * @method static \Illuminate\Database\Eloquent\Builder<static>|Transaction whereNgnBalanceBefore($value)
+ * @method static \Illuminate\Database\Eloquent\Builder<static>|Transaction wherePreviousHash($value)
+ * @method static \Illuminate\Database\Eloquent\Builder<static>|Transaction whereProvider($value)
+ * @method static \Illuminate\Database\Eloquent\Builder<static>|Transaction whereProviderReference($value)
+ * @method static \Illuminate\Database\Eloquent\Builder<static>|Transaction whereProviderResponse($value)
+ * @method static \Illuminate\Database\Eloquent\Builder<static>|Transaction whereRecipientUserId($value)
+ * @method static \Illuminate\Database\Eloquent\Builder<static>|Transaction whereReference($value)
+ * @method static \Illuminate\Database\Eloquent\Builder<static>|Transaction whereSenderUserId($value)
+ * @method static \Illuminate\Database\Eloquent\Builder<static>|Transaction whereStatus($value)
+ * @method static \Illuminate\Database\Eloquent\Builder<static>|Transaction whereTotalAmount($value)
+ * @method static \Illuminate\Database\Eloquent\Builder<static>|Transaction whereTransactionCategoryId($value)
+ * @method static \Illuminate\Database\Eloquent\Builder<static>|Transaction whereType($value)
+ * @method static \Illuminate\Database\Eloquent\Builder<static>|Transaction whereUpdatedAt($value)
+ * @method static \Illuminate\Database\Eloquent\Builder<static>|Transaction whereUsdBalanceAfter($value)
+ * @method static \Illuminate\Database\Eloquent\Builder<static>|Transaction whereUsdBalanceBefore($value)
+ * @method static \Illuminate\Database\Eloquent\Builder<static>|Transaction whereUserId($value)
+ * @mixin \Eloquent
+ */
 class Transaction extends Model
 {
     use HasFactory;
