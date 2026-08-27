@@ -135,6 +135,18 @@ class BillsController extends Controller
                 'provider_response' => $providerResult['raw'],
             ])->save();
 
+            if (in_array($data['type'], ['airtime', 'data']) && ($data['save_beneficiary'] ?? false)) {
+                \App\Models\BillBeneficiary::updateOrCreate(
+                    ['user_id' => $user->id, 'type' => $data['type'], 'recipient' => $data['recipient']],
+                    ['provider' => $data['provider'], 'last_used_at' => now()]
+                );
+
+                \App\Models\BillBeneficiary::where('user_id', $user->id)
+                ->where('type', $data['type'])
+                ->where('recipient', $data['recipient'])
+                ->update(['last_used_at' => now()]);
+            }
+
             ActivityLogger::log(
                 userId: $user->id,
                 action: 'bill_payment',
@@ -230,7 +242,6 @@ class BillsController extends Controller
         };
     }
 
-
     public function validateMeter(Request $request)
     {
 
@@ -261,7 +272,6 @@ class BillsController extends Controller
         ]);
     }
 
-
     public function validateIuc(Request $request)
     {
         
@@ -281,6 +291,22 @@ class BillsController extends Controller
         }
 
         return response()->json(['customer_name' => $result['customer_name']]);
+    }
+
+
+    public function beneficiaries(Request $request)
+    {
+        $type = $request->query('type'); // 'airtime' or 'data'
+
+        $query = \App\Models\BillBeneficiary::where('user_id', $request->user()->id);
+
+        if ($type) {
+            $query->where('type', $type);
+        }
+
+        $beneficiaries = $query->orderByDesc('last_used_at')->limit(5)->get();
+
+        return response()->json(['beneficiaries' => $beneficiaries]);
     }
 
 

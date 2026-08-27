@@ -3,6 +3,8 @@
 use App\Http\Controllers\AccountSecurityController;
 use App\Http\Controllers\Admin\AdminAuthController;
 use App\Http\Controllers\Admin\AdminBillProvidersController;
+use App\Http\Controllers\Admin\AdminCardRequestsController;
+use App\Http\Controllers\Admin\AdminCardSettingsController;
 use App\Http\Controllers\Admin\AdminManagementController;
 use App\Http\Controllers\Admin\AdminSavingsSettingsController;
 use App\Http\Controllers\Admin\AdminUserController;
@@ -11,6 +13,7 @@ use App\Http\Controllers\Auth\OtpController;
 use App\Http\Controllers\Auth\PasswordResetController;
 use App\Http\Controllers\Auth\PinController;
 use App\Http\Controllers\BillsController;
+use App\Http\Controllers\CardsController;
 use App\Http\Controllers\DevToolsController;
 use App\Http\Controllers\KycController;
 use App\Http\Controllers\SavingsController;
@@ -91,6 +94,12 @@ Route::middleware('app.origin')->group(function () {
         Route::post('bills/validate-meter', [BillsController::class, 'validateMeter']);
         Route::post('bills/validate-iuc', [BillsController::class, 'validateIuc']);
 
+        Route::get('bills/beneficiaries', [BillsController::class, 'beneficiaries']);
+
+        Route::get('cards', [CardsController::class, 'index']);
+
+        Route::get('cards/settings', [CardsController::class, 'settings']);
+
         Route::middleware(['balance.integrity', 'idempotent'])->group(function () {
             Route::post('transfer/send', [TransferController::class, 'send'])->middleware('throttle:login');
             Route::post('transfer/send-to-user', [TransferController::class, 'sendToUser'])->middleware('throttle:login');
@@ -98,17 +107,17 @@ Route::middleware('app.origin')->group(function () {
             Route::post('savings/{plan}/withdraw', [SavingsController::class, 'withdraw']);
             Route::post('savings/{plan}/topup', [SavingsController::class, 'topUp']);
             Route::post('bills/pay', [BillsController::class, 'pay']);
+            Route::post('cards/request', [CardsController::class, 'store']);
         });
 
     });
 
 });
 
+
 // ADMIN
 Route::prefix('admin')->group(function () {
-
     Route::post('login', [AdminAuthController::class, 'login'])->middleware('throttle:login');
-
     Route::middleware(['auth:sanctum', 'is.admin'])->group(function () {
         Route::post('logout', [AdminAuthController::class, 'logout']);
         Route::get('me', [AdminAuthController::class, 'me']);
@@ -120,8 +129,11 @@ Route::prefix('admin')->group(function () {
         Route::post('users/{user}/unlock', [AdminUserController::class, 'unlock']);
         Route::post('users/{user}/deactivate', [AdminUserController::class, 'deactivate']);
 
-        // 7|sCvLhotliITJVVvwFQCMepCAzIdl916FXrAfDqiA5c7455c5
-        
+        Route::get('card-requests', [AdminCardRequestsController::class, 'index']);
+        Route::get('card-requests/{cardRequest}', [AdminCardRequestsController::class, 'show']);
+        Route::post('card-requests/{cardRequest}/fulfill', [AdminCardRequestsController::class, 'fulfill']);
+        Route::post('card-requests/{cardRequest}/reject', [AdminCardRequestsController::class, 'reject']);
+
         Route::middleware('is.super_admin')->group(function () {
             Route::get('admins', [AdminManagementController::class, 'index']);
             Route::post('admins', [AdminManagementController::class, 'store']);
@@ -137,11 +149,13 @@ Route::prefix('admin')->group(function () {
             Route::post('bill-providers/{provider}/plans', [AdminBillProvidersController::class, 'storePlan']);
             Route::put('bill-plans/{plan}', [AdminBillProvidersController::class, 'updatePlan']);
             Route::delete('bill-plans/{plan}', [AdminBillProvidersController::class, 'destroyPlan']);
+            Route::get('card-settings', [AdminCardSettingsController::class, 'index']);
+            Route::put('card-settings/{key}', [AdminCardSettingsController::class, 'update']);
         });
 
     });
-
 });
+
 
 // Dev environment only
 if (app()->environment(['local', 'development'])) {

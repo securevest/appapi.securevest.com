@@ -22,6 +22,7 @@ class PayBillRequest extends FormRequest
                 'recipient' => ['required', 'string', 'digits:11'],
                 'amount' => ['required', 'numeric', 'min:50'],
                 'pin' => ['required', 'digits:4'],
+                'save_beneficiary' => ['boolean'],
             ],
             'data' => [
                 'type' => ['required', 'in:data'],
@@ -30,6 +31,7 @@ class PayBillRequest extends FormRequest
                 'plan_name' => ['required', 'string'],
                 'amount' => ['required', 'numeric', 'min:1'],
                 'pin' => ['required', 'digits:4'],
+                'save_beneficiary' => ['boolean'],
             ],
             'electricity' => [
                 'type' => ['required', 'in:electricity'],
