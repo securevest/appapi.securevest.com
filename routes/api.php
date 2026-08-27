@@ -88,6 +88,9 @@ Route::middleware('app.origin')->group(function () {
 
         Route::get('savings', [SavingsController::class, 'index']);
 
+        Route::post('bills/validate-meter', [BillsController::class, 'validateMeter']);
+        Route::post('bills/validate-iuc', [BillsController::class, 'validateIuc']);
+
         Route::middleware(['balance.integrity', 'idempotent'])->group(function () {
             Route::post('transfer/send', [TransferController::class, 'send'])->middleware('throttle:login');
             Route::post('transfer/send-to-user', [TransferController::class, 'sendToUser'])->middleware('throttle:login');

@@ -13,6 +13,7 @@ use App\Services\ActivityLogger;
 use App\Services\DataStationService;
 use App\Services\TransactionHashService;
 use App\Traits\VerifiesPin;
+use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
 use Illuminate\Validation\ValidationException;
@@ -228,5 +229,60 @@ class BillsController extends Controller
             default => 'Bill payment',
         };
     }
+
+
+    public function validateMeter(Request $request)
+    {
+
+        $data = $request->validate([
+            'meter_number' => ['required', 'string'],
+            'disco' => ['required', 'string'], // bill_provider code
+            'meter_type' => ['required', 'in:prepaid,postpaid'],
+        ]);
+
+        $provider = BillProvider::where('code', $data['disco'])->firstOrFail();
+        $discoName = $provider->external_reference['disco_name'] ?? $provider->name;
+
+        $result = app(DataStationService::class)->validateMeter(
+            $data['meter_number'],
+            $discoName,
+            $data['meter_type'] === 'prepaid' ? 1 : 2
+        );
+
+        if (!$result['success']) {
+            throw ValidationException::withMessages([
+                'meter_number' => [$result['message'] ?? 'Invalid meter number.'],
+            ]);
+        }
+
+        return response()->json([
+            'customer_name' => $result['customer_name'],
+            'customer_address' => $result['customer_address'],
+        ]);
+    }
+
+
+    public function validateIuc(Request $request)
+    {
+        
+        $data = $request->validate([
+            'smart_card_number' => ['required', 'string'],
+            'provider' => ['required', 'string'],
+        ]);
+
+        $provider = BillProvider::where('code', $data['provider'])->firstOrFail();
+
+        $result = app(DataStationService::class)->validateIuc($data['smart_card_number'], $provider->name);
+
+        if (!$result['success']) {
+            throw ValidationException::withMessages([
+                'smart_card_number' => [$result['message'] ?? 'Invalid smart card / IUC number.'],
+            ]);
+        }
+
+        return response()->json(['customer_name' => $result['customer_name']]);
+    }
+
+
 
 }
