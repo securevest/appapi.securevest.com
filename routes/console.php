@@ -15,4 +15,6 @@ Schedule::command('savings:process-matured-fixed-plans')->dailyAt('01:15');
 Schedule::command('savings:accrue-flexi-interest')->dailyAt('00:30');
 Schedule::command('bills:resolve-pending')->everyFiveMinutes();
 
+Schedule::command('transactions:verify-chains')->daily();
+
 // 9|Tu7fz7hayMvHuFUcQ9c4DmqiltiAFhOBlbY4Tfr4440ccc0c
