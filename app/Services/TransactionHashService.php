@@ -35,9 +35,14 @@ class TransactionHashService
      */
     public function chainAndSave(Transaction $transaction): void
     {
+        // lockForUpdate() forces a "current read" instead of a stale
+        // REPEATABLE-READ snapshot — critical here, since without it this
+        // SELECT can return outdated data even after waiting on the
+        // user-row lock elsewhere in the same request.
         $previous = Transaction::where('user_id', $transaction->user_id)
             ->where('id', '!=', $transaction->id)
             ->orderByDesc('id')
+            ->lockForUpdate()
             ->first();
 
         $previousHash = $previous?->hash;
