@@ -28,6 +28,7 @@ class RegisterRequest extends FormRequest
             'os_version' => ['required', 'string', 'max:100'],
             'app_version' => ['required', 'string', 'max:50'],
             'push_token' => ['nullable', 'string', 'max:500'], // push token can still be absent (e.g. permission denied)
+            'referral_code' => ['nullable', 'string', 'exists:users,referral_code'],
         ];
     }
 

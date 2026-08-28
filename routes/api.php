@@ -6,7 +6,9 @@ use App\Http\Controllers\Admin\AdminBillProvidersController;
 use App\Http\Controllers\Admin\AdminCardRequestsController;
 use App\Http\Controllers\Admin\AdminCardSettingsController;
 use App\Http\Controllers\Admin\AdminManagementController;
+use App\Http\Controllers\Admin\AdminReferralSettingsController;
 use App\Http\Controllers\Admin\AdminSavingsSettingsController;
+use App\Http\Controllers\Admin\AdminSecurityEventsController;
 use App\Http\Controllers\Admin\AdminUserController;
 use App\Http\Controllers\Auth\AuthController;
 use App\Http\Controllers\Auth\OtpController;
@@ -16,6 +18,7 @@ use App\Http\Controllers\BillsController;
 use App\Http\Controllers\CardsController;
 use App\Http\Controllers\DevToolsController;
 use App\Http\Controllers\KycController;
+use App\Http\Controllers\ReferralController;
 use App\Http\Controllers\SavingsController;
 use App\Http\Controllers\TransactionController;
 use App\Http\Controllers\TransferController;
@@ -100,6 +103,10 @@ Route::middleware('app.origin')->group(function () {
 
         Route::get('cards/settings', [CardsController::class, 'settings']);
 
+        Route::get('cards/{cardRequest}/transaction', [CardsController::class, 'transaction']);
+
+        Route::get('referrals', [ReferralController::class, 'show']);
+
         Route::middleware(['balance.integrity', 'idempotent'])->group(function () {
             Route::post('transfer/send', [TransferController::class, 'send'])->middleware('throttle:login');
             Route::post('transfer/send-to-user', [TransferController::class, 'sendToUser'])->middleware('throttle:login');
@@ -108,6 +115,7 @@ Route::middleware('app.origin')->group(function () {
             Route::post('savings/{plan}/topup', [SavingsController::class, 'topUp']);
             Route::post('bills/pay', [BillsController::class, 'pay']);
             Route::post('cards/request', [CardsController::class, 'store']);
+            Route::post('cards/{cardRequest}/topup', [CardsController::class, 'topUp']);
         });
 
     });
@@ -134,6 +142,9 @@ Route::prefix('admin')->group(function () {
         Route::post('card-requests/{cardRequest}/fulfill', [AdminCardRequestsController::class, 'fulfill']);
         Route::post('card-requests/{cardRequest}/reject', [AdminCardRequestsController::class, 'reject']);
 
+        Route::get('security-events', [AdminSecurityEventsController::class, 'index']);
+        Route::post('security-events/{securityEvent}/reviewed', [AdminSecurityEventsController::class, 'markReviewed']);
+
         Route::middleware('is.super_admin')->group(function () {
             Route::get('admins', [AdminManagementController::class, 'index']);
             Route::post('admins', [AdminManagementController::class, 'store']);
@@ -151,6 +162,9 @@ Route::prefix('admin')->group(function () {
             Route::delete('bill-plans/{plan}', [AdminBillProvidersController::class, 'destroyPlan']);
             Route::get('card-settings', [AdminCardSettingsController::class, 'index']);
             Route::put('card-settings/{key}', [AdminCardSettingsController::class, 'update']);
+
+            Route::get('referral-settings', [AdminReferralSettingsController::class, 'index']);
+            Route::put('referral-settings/{key}', [AdminReferralSettingsController::class, 'update']);
         });
 
     });

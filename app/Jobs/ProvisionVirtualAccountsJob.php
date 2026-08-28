@@ -5,6 +5,7 @@ namespace App\Jobs;
 use App\Models\User;
 use App\Services\ActivityLogger;
 use App\Services\BankSimulatorService;
+use App\Services\ReferralRewardService;
 use Illuminate\Bus\Queueable;
 use Illuminate\Contracts\Queue\ShouldQueue;
 use Illuminate\Foundation\Bus\Dispatchable;
@@ -20,7 +21,7 @@ class ProvisionVirtualAccountsJob implements ShouldQueue
 
     public function __construct(private int $userId) {}
 
-    public function handle(BankSimulatorService $bankSimulator): void
+    public function handle(BankSimulatorService $bankSimulator, ReferralRewardService $referralRewardService): void
     {
         $user = User::find($this->userId);
 
@@ -35,6 +36,11 @@ class ProvisionVirtualAccountsJob implements ShouldQueue
             action: 'virtual_accounts_provisioned',
             description: count($accounts) . ' virtual account(s) provisioned (queued)',
         );
+
+        // Virtual account provisioning only happens after KYC/Tier
+        // verification succeeds, so this is the correct point to check
+        // and pay out any pending referral reward for this user.
+        $referralRewardService->handleKycCompleted($user);
     }
 
     public function failed(\Throwable $exception): void

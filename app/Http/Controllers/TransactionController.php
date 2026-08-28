@@ -8,13 +8,12 @@ use Illuminate\Http\Request;
 
 class TransactionController extends Controller
 {
-
     public function recent(Request $request)
     {
         $limit = min((int) $request->query('limit', 10), 50);
 
         $transactions = Transaction::where('user_id', $request->user()->id)
-            ->with(['category', 'beneficiary'])
+            ->with(['category', 'beneficiary', 'senderUser:id,username', 'recipientUser:id,username'])
             ->orderByDesc('id')
             ->limit($limit)
             ->get()
@@ -26,7 +25,7 @@ class TransactionController extends Controller
     public function index(Request $request)
     {
         $query = Transaction::where('user_id', $request->user()->id)
-            ->with(['category', 'beneficiary']);
+            ->with(['category', 'beneficiary', 'senderUser:id,username', 'recipientUser:id,username']);
 
         if ($request->filled('category')) {
             $query->whereHas('category', fn ($q) => $q->where('slug', $request->query('category')));
@@ -51,24 +50,79 @@ class TransactionController extends Controller
     }
 
     /**
-     * Shapes a Transaction row into exactly what the Flutter dashboard's
-     * TransactionTile needs — a human-readable title, subtitle (formatted
-     * date/time), amount, and credit/debit type — rather than exposing
-     * every raw column (balance snapshots, provider payloads, etc.) that
-     * the home screen has no use for.
+     * Shapes a Transaction row into what the Flutter app needs — both the
+     * lightweight fields the dashboard list tiles use (title, subtitle,
+     * amount, type), and the richer detail fields the Transaction Details
+     * screen uses to show type-specific info (bill provider/recipient,
+     * transfer beneficiary/bank, etc.). Detail fields are simply null/absent
+     * when not applicable, so list views are unaffected.
      */
     private function formatForClient(Transaction $t): array
     {
-        return [
+        $categorySlug = $t->category?->slug;
+
+        $data = [
             'id' => $t->id,
             'reference' => $t->reference,
             'title' => $this->buildTitle($t),
             'subtitle' => $this->formatDate($t->created_at),
+            'narration' => $t->narration,
             'amount' => (float) $t->amount,
             'type' => $t->type,
             'status' => $t->status,
             'currency' => $t->currency,
+            'provider' => $t->provider,
+            'created_at' => $t->created_at?->toIso8601String(),
+            'ip_address' => $t->ip_address,
+            'category_slug' => $categorySlug,
         ];
+
+        // Transfer-specific fields
+        if ($t->beneficiary) {
+            $data['recipient_name'] = $t->beneficiary->account_name;
+            $data['bank_name'] = $t->beneficiary->bank_name;
+            $data['account_number'] = $t->beneficiary->account_number;
+        } elseif ($t->recipientUser) {
+            $data['recipient_name'] = $t->recipientUser->username;
+        } elseif ($t->senderUser) {
+            $data['recipient_name'] = $t->senderUser->username;
+        }
+
+        // Bill payment-specific fields — only load the relation if this
+        // transaction is actually a bill payment, to avoid an unnecessary
+        // query on every other transaction type.
+        if (in_array($categorySlug, ['airtime', 'data', 'electricity', 'cable'])) {
+            $billPayment = \App\Models\BillPayment::where('transaction_id', $t->id)->first();
+            if ($billPayment) {
+                $data['bill_type'] = $billPayment->type;
+                $data['bill_provider'] = $billPayment->provider;
+                $data['bill_recipient'] = $billPayment->recipient;
+                $data['plan_name'] = $billPayment->plan_name;
+                $data['meter_type'] = $billPayment->meter_type;
+            }
+        }
+
+        // Savings-specific fields
+        if ($categorySlug === 'savings') {
+            $savingsPlan = \App\Models\SavingsPlan::where('user_id', $t->user_id)
+                ->where('id', $t->metadata['savings_plan_id'] ?? null)
+                ->first();
+            if ($savingsPlan) {
+                $data['savings_plan_title'] = $savingsPlan->title;
+            }
+        }
+
+        // Card-specific fields
+        if ($categorySlug === 'cards') {
+            $cardRequest = \App\Models\CardRequest::where('transaction_id', $t->id)->first();
+            if ($cardRequest) {
+                $data['card_type'] = $cardRequest->card_type;
+                $data['card_currency'] = $cardRequest->currency;
+                $data['card_scheme'] = $cardRequest->scheme;
+            }
+        }
+
+        return $data;
     }
 
     private function buildTitle(Transaction $t): string
@@ -110,7 +164,4 @@ class TransactionController extends Controller
 
         return $date->format('M j, h:i A');
     }
-
-
-    
 }

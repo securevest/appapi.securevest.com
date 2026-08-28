@@ -208,5 +208,17 @@ class User extends Authenticatable
         return $this->hasMany(SavingsPlan::class);
     }
 
+    public static function generateReferralCode(string $username): string
+    {
+        $base = strtoupper(preg_replace('/[^A-Za-z0-9]/', '', $username));
+        $base = substr($base, 0, 6) ?: 'USER';
+
+        do {
+            $code = $base . strtoupper(substr(bin2hex(random_bytes(3)), 0, 4));
+        } while (self::where('referral_code', $code)->exists());
+
+        return $code;
+    }
+
     
 }

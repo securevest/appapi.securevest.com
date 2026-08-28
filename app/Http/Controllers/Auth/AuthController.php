@@ -6,6 +6,7 @@ use App\Http\Controllers\Controller;
 use App\Http\Requests\Auth\LoginRequest;
 use App\Http\Requests\Auth\RegisterRequest;
 use App\Http\Requests\Auth\VerifyLoginOtpRequest;
+use App\Models\Device;
 use App\Models\User;
 use App\Services\ActivityLogger;
 use App\Services\DeviceService;
@@ -25,20 +26,30 @@ class AuthController extends Controller
         $validated = $request->validated();
 
         $user = DB::transaction(function () use ($validated, $request) {
+            $referrer = null;
+            if (!empty($validated['referral_code'])) {
+                $referrer = User::where('referral_code', $validated['referral_code'])->first();
+            }
+
             $user = User::create([
                 'first_name' => $validated['first_name'] ?? null,
                 'last_name' => $validated['last_name'] ?? null,
                 'username' => $validated['username'],
                 'email' => $validated['email'],
                 'password' => Hash::make($validated['password']),
+                'referred_by' => $referrer?->id,
             ]);
+
+            $user->forceFill(['referral_code' => User::generateReferralCode($user->username)])->save();
 
             $device = DeviceService::upsert($user->id, $validated, $request);
 
             ActivityLogger::log(
                 userId: $user->id,
                 action: 'register',
-                description: 'User registered',
+                description: $referrer
+                    ? "User registered via referral from {$referrer->username}"
+                    : 'User registered',
                 request: $request,
                 deviceId: $device->id,
             );
@@ -122,6 +133,12 @@ class AuthController extends Controller
 
         $this->otpService->verify($user, $validated['code'], 'login');
 
+        // Check BEFORE upsert — once upsert runs, this device is on file and
+        // we'd never be able to tell it was new.
+        $isNewDevice = !Device::where('user_id', $user->id)
+            ->where('device_id', $validated['device_id'])
+            ->exists();
+
         $device = DeviceService::upsert($user->id, $validated, $request);
 
         $user->forceFill(['last_login_at' => now()])->save();
@@ -133,6 +150,34 @@ class AuthController extends Controller
             request: $request,
             deviceId: $device->id,
         );
+
+        if ($isNewDevice) {
+            ActivityLogger::log(
+                userId: $user->id,
+                action: 'new_device_login',
+                description: "Login from a new device: {$device->device_model} ({$device->platform})",
+                request: $request,
+                deviceId: $device->id,
+            );
+
+            \App\Models\SecurityEvent::create([
+                'user_id' => $user->id,
+                'device_id' => $device->id,
+                'type' => 'new_device_login',
+                'ip_address' => $request->ip(),
+                'description' => "Login from a new device: {$device->device_model} ({$device->platform}) at IP {$request->ip()}",
+            ]);
+
+            \Illuminate\Support\Facades\Mail::to($user->email)->send(
+                new \App\Mail\NewDeviceLoginMail(
+                    user: $user,
+                    deviceModel: $device->device_model ?? 'Unknown device',
+                    platform: $device->platform ?? 'unknown',
+                    ipAddress: $request->ip(),
+                    loginAt: now(),
+                )
+            );
+        }
 
         $tokenName = $validated['device_id'] ?? 'auth_token';
         $token = $user->createToken($tokenName)->plainTextToken;
