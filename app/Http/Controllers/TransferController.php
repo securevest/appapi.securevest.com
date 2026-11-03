@@ -6,6 +6,7 @@ use App\Http\Requests\Transfer\ResolveAccountRequest;
 use App\Http\Requests\Transfer\SendToUserRequest;
 use App\Http\Requests\Transfer\SendTransferRequest;
 use App\Models\Beneficiary;
+use App\Models\FavoriteBeneficiary;
 use App\Models\Transaction;
 use App\Models\TransactionCategory;
 use App\Models\User;
@@ -19,6 +20,22 @@ use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Validation\ValidationException;
 
+/**
+ * Security changes in this version:
+ *
+ *  - send() and sendToUser(): user rows are locked (SELECT ... FOR UPDATE)
+ *    inside the DB transaction, and balance + tier limits are checked AFTER
+ *    the lock against fresh values. Fixes the race condition where parallel
+ *    requests could both pass the balance check and double-spend.
+ *  - sendToUser() locks sender and recipient in a fixed order (by id) to
+ *    avoid deadlocks, and enforces the recipient's tier max balance.
+ *  - send() reverses a failed rail transfer by ADDING the amount back under a
+ *    lock, instead of overwriting the balance with a stale value.
+ *  - sendToUser() no longer crashes (500) when the username doesn't exist.
+ *  - Money math uses bcmath strings instead of floats.
+ *  - Duplicated PIN-check code moved into assertValidPin().
+ *  - recentUserRecipients() bounded so it can't load a user's whole history.
+ */
 class TransferController extends Controller
 {
     private const PIN_MAX_ATTEMPTS = 5;
@@ -69,6 +86,9 @@ class TransferController extends Controller
         return response()->json(['beneficiaries' => $beneficiaries]);
     }
 
+    /**
+     * External bank transfer.
+     */
     public function send(SendTransferRequest $request)
     {
         $user = $request->user();
@@ -82,57 +102,31 @@ class TransferController extends Controller
             ]);
         }
 
-        $this->tierLimits->assertWithinLimit($user, (float) $data['amount']);
+        $this->assertValidPin($user, (string) $data['pin']);
 
-        // PIN check — same lockout pattern as PinController::verify().
-        $lockoutKey = "pin_lockout_until_{$user->id}";
-        $lockedUntil = cache()->get($lockoutKey);
-
-        if ($lockedUntil && now()->lessThan($lockedUntil)) {
-            $secondsLeft = now()->diffInSeconds($lockedUntil);
-            throw ValidationException::withMessages([
-                'pin' => ["Too many attempts. Try again in {$secondsLeft} seconds."],
-            ]);
-        }
-
-        if (!$user->pin || !Hash::check($data['pin'], $user->pin)) {
-            $attemptsKey = "pin_attempts_{$user->id}";
-            $attempts = cache()->increment($attemptsKey);
-            cache()->put($attemptsKey, $attempts, now()->addMinutes(self::PIN_LOCKOUT_MINUTES));
-
-            if ($attempts >= self::PIN_MAX_ATTEMPTS) {
-                cache()->put($lockoutKey, now()->addMinutes(self::PIN_LOCKOUT_MINUTES), now()->addMinutes(self::PIN_LOCKOUT_MINUTES));
-                cache()->forget($attemptsKey);
-                throw ValidationException::withMessages([
-                    'pin' => ['Too many attempts. Please try again in ' . self::PIN_LOCKOUT_MINUTES . ' minutes.'],
-                ]);
-            }
-
-            $remaining = self::PIN_MAX_ATTEMPTS - $attempts;
-            throw ValidationException::withMessages([
-                'pin' => ["Incorrect PIN. {$remaining} attempt" . ($remaining === 1 ? '' : 's') . ' left.'],
-            ]);
-        }
-
-        cache()->forget("pin_attempts_{$user->id}");
-        cache()->forget($lockoutKey);
-
-        $amount = (float) $data['amount'];
-        $fee = $this->calculateFee($amount);
-        $totalAmount = $amount + $fee;
-
-        if ($user->ngn_balance < $totalAmount) {
-            throw ValidationException::withMessages([
-                'amount' => ['Insufficient balance.'],
-            ]);
-        }
+        $amount = $this->money($data['amount']);
+        $fee = $this->money($this->calculateFee((float) $amount));
+        $totalAmount = bcadd($amount, $fee, 2);
 
         $transferCategory = TransactionCategory::where('slug', 'transfer')->first();
 
         $result = DB::transaction(function () use ($user, $data, $amount, $fee, $totalAmount, $transferCategory, $request) {
+            // Lock this user's row until commit. Any concurrent money request
+            // for the same user waits here and then sees the debited balance.
+            $lockedUser = User::whereKey($user->id)->lockForUpdate()->firstOrFail();
+
+            // Limits and balance are checked against the locked, fresh row.
+            $this->tierLimits->assertWithinLimit($lockedUser, (float) $amount);
+
+            if (bccomp($this->money($lockedUser->ngn_balance), $totalAmount, 2) < 0) {
+                throw ValidationException::withMessages([
+                    'amount' => ['Insufficient balance.'],
+                ]);
+            }
+
             $beneficiary = Beneficiary::updateOrCreate(
                 [
-                    'user_id' => $user->id,
+                    'user_id' => $lockedUser->id,
                     'account_number' => $data['account_number'],
                     'bank_code' => $data['bank_code'],
                 ],
@@ -143,16 +137,16 @@ class TransferController extends Controller
                 ]
             );
 
-            $balanceBefore = $user->ngn_balance;
-            $balanceAfter = $balanceBefore - $totalAmount;
+            $balanceBefore = $this->money($lockedUser->ngn_balance);
+            $balanceAfter = bcsub($balanceBefore, $totalAmount, 2);
 
-            // Debit immediately, then attempt the actual (simulated) transfer.
-            // If the rail call fails, we reverse the debit below.
-            $user->forceFill(['ngn_balance' => $balanceAfter])->save();
+            // Debit immediately, then call the rail outside the transaction.
+            // If the rail call fails, the debit is reversed below.
+            $lockedUser->forceFill(['ngn_balance' => $balanceAfter])->save();
 
             $transaction = Transaction::create([
                 'reference' => 'TXN-' . strtoupper(str()->random(12)),
-                'user_id' => $user->id,
+                'user_id' => $lockedUser->id,
                 'transaction_category_id' => $transferCategory?->id,
                 'beneficiary_id' => $beneficiary->id,
                 'type' => 'debit',
@@ -163,8 +157,8 @@ class TransferController extends Controller
                 'total_amount' => $totalAmount,
                 'ngn_balance_before' => $balanceBefore,
                 'ngn_balance_after' => $balanceAfter,
-                'usd_balance_before' => $user->usd_balance,
-                'usd_balance_after' => $user->usd_balance,
+                'usd_balance_before' => $lockedUser->usd_balance,
+                'usd_balance_after' => $lockedUser->usd_balance,
                 'status' => 'pending',
                 'initiated_at' => now(),
                 'provider' => 'simulated_transfer_rail',
@@ -174,20 +168,29 @@ class TransferController extends Controller
 
             app(TransactionHashService::class)->chainAndSave($transaction);
 
-            return ['transaction' => $transaction, 'beneficiary' => $beneficiary, 'balanceBefore' => $balanceBefore];
+            return ['transaction' => $transaction, 'beneficiary' => $beneficiary];
         });
 
+        // Network call happens OUTSIDE the DB transaction so the row lock is
+        // never held while waiting on the bank rail.
         $transferResult = $this->simulator->sendTransfer($data);
 
         if (!$transferResult['success']) {
-            // Reverse the debit — the rail call failed, funds never left.
-            $user->forceFill(['ngn_balance' => $result['balanceBefore']])->save();
+            // Reverse the debit — add the money back under a lock rather than
+            // overwriting the balance with a stale "before" value.
+            DB::transaction(function () use ($user, $totalAmount, $result, $transferResult) {
+                $lockedUser = User::whereKey($user->id)->lockForUpdate()->firstOrFail();
 
-            $result['transaction']->update([
-                'status' => 'failed',
-                'failure_reason' => $transferResult['error'],
-                'completed_at' => now(),
-            ]);
+                $lockedUser->forceFill([
+                    'ngn_balance' => bcadd($this->money($lockedUser->ngn_balance), $totalAmount, 2),
+                ])->save();
+
+                $result['transaction']->update([
+                    'status' => 'failed',
+                    'failure_reason' => $transferResult['error'],
+                    'completed_at' => now(),
+                ]);
+            });
 
             ActivityLogger::log(
                 userId: $user->id,
@@ -223,13 +226,21 @@ class TransferController extends Controller
         ]);
     }
 
+    /**
+     * In-app wallet-to-wallet transfer.
+     */
     public function sendToUser(SendToUserRequest $request)
     {
-
         $sender = $request->user();
         $data = $request->validated();
 
         $recipient = User::where('username', $data['username'])->first();
+
+        if (!$recipient) {
+            throw ValidationException::withMessages([
+                'username' => ['No SecureVest user found with this username.'],
+            ]);
+        }
 
         if ($recipient->id === $sender->id) {
             throw ValidationException::withMessages([
@@ -237,7 +248,7 @@ class TransferController extends Controller
             ]);
         }
 
-        // NEW — recipient must be at least Tier 1 to receive money at all.
+        // Recipient must be at least Tier 1 to receive money at all.
         if ($recipient->tier < 1) {
             throw ValidationException::withMessages([
                 'username' => ['This user has not verified their identity and cannot receive money yet.'],
@@ -250,70 +261,66 @@ class TransferController extends Controller
             ]);
         }
 
-        $this->tierLimits->assertWithinLimit($sender, (float) $data['amount']);
+        $this->assertValidPin($sender, (string) $data['pin']);
 
-        // PIN check — identical pattern to send()
-        $lockoutKey = "pin_lockout_until_{$sender->id}";
-        $lockedUntil = cache()->get($lockoutKey);
-
-        if ($lockedUntil && now()->lessThan($lockedUntil)) {
-            $secondsLeft = now()->diffInSeconds($lockedUntil);
-            throw ValidationException::withMessages([
-                'pin' => ["Too many attempts. Try again in {$secondsLeft} seconds."],
-            ]);
-        }
-
-        if (!$sender->pin || !Hash::check($data['pin'], $sender->pin)) {
-            $attemptsKey = "pin_attempts_{$sender->id}";
-            $attempts = cache()->increment($attemptsKey);
-            cache()->put($attemptsKey, $attempts, now()->addMinutes(self::PIN_LOCKOUT_MINUTES));
-
-            if ($attempts >= self::PIN_MAX_ATTEMPTS) {
-                cache()->put($lockoutKey, now()->addMinutes(self::PIN_LOCKOUT_MINUTES), now()->addMinutes(self::PIN_LOCKOUT_MINUTES));
-                cache()->forget($attemptsKey);
-                throw ValidationException::withMessages([
-                    'pin' => ['Too many attempts. Please try again in ' . self::PIN_LOCKOUT_MINUTES . ' minutes.'],
-                ]);
-            }
-
-            $remaining = self::PIN_MAX_ATTEMPTS - $attempts;
-            throw ValidationException::withMessages([
-                'pin' => ["Incorrect PIN. {$remaining} attempt" . ($remaining === 1 ? '' : 's') . ' left.'],
-            ]);
-        }
-
-        cache()->forget("pin_attempts_{$sender->id}");
-        cache()->forget($lockoutKey);
-
-        $amount = (float) $data['amount'];
+        $amount = $this->money($data['amount']);
         // In-app transfers are free — no rail fee, since no external bank is involved.
-        $fee = 0.00;
-        $totalAmount = $amount + $fee;
-
-        if ($sender->ngn_balance < $totalAmount) {
-            throw ValidationException::withMessages([
-                'amount' => ['Insufficient balance.'],
-            ]);
-        }
+        $fee = '0.00';
+        $totalAmount = bcadd($amount, $fee, 2);
 
         $transferCategory = TransactionCategory::where('slug', 'transfer')->first();
 
         $result = DB::transaction(function () use ($sender, $recipient, $amount, $fee, $totalAmount, $transferCategory, $data, $request) {
-            $senderBalanceBefore = $sender->ngn_balance;
-            $senderBalanceAfter = $senderBalanceBefore - $totalAmount;
-            $sender->forceFill(['ngn_balance' => $senderBalanceAfter])->save();
+            // Lock BOTH rows, always in ascending id order, so two users
+            // sending to each other at the same time can't deadlock.
+            $locked = User::whereIn('id', [$sender->id, $recipient->id])
+                ->orderBy('id')
+                ->lockForUpdate()
+                ->get()
+                ->keyBy('id');
 
-            $recipientBalanceBefore = $recipient->ngn_balance;
-            $recipientBalanceAfter = $recipientBalanceBefore + $amount;
-            $recipient->forceFill(['ngn_balance' => $recipientBalanceAfter])->save();
+            $lockedSender = $locked->get($sender->id);
+            $lockedRecipient = $locked->get($recipient->id);
+
+            if (!$lockedSender || !$lockedRecipient) {
+                throw ValidationException::withMessages([
+                    'username' => ['This transfer could not be completed.'],
+                ]);
+            }
+
+            // Limits and balances checked against locked, fresh rows.
+            $this->tierLimits->assertWithinLimit($lockedSender, (float) $amount);
+
+            if (bccomp($this->money($lockedSender->ngn_balance), $totalAmount, 2) < 0) {
+                throw ValidationException::withMessages([
+                    'amount' => ['Insufficient balance.'],
+                ]);
+            }
+
+            $senderBalanceBefore = $this->money($lockedSender->ngn_balance);
+            $senderBalanceAfter = bcsub($senderBalanceBefore, $totalAmount, 2);
+
+            $recipientBalanceBefore = $this->money($lockedRecipient->ngn_balance);
+            $recipientBalanceAfter = bcadd($recipientBalanceBefore, $amount, 2);
+
+            // Enforce the recipient's tier maximum balance (null = no cap).
+            $recipientMax = $this->tierLimits->maxBalanceFor($lockedRecipient);
+            if ($recipientMax !== null && bccomp($recipientBalanceAfter, $this->money($recipientMax), 2) > 0) {
+                throw ValidationException::withMessages([
+                    'amount' => ['The recipient cannot receive this amount at their current account level.'],
+                ]);
+            }
+
+            $lockedSender->forceFill(['ngn_balance' => $senderBalanceAfter])->save();
+            $lockedRecipient->forceFill(['ngn_balance' => $recipientBalanceAfter])->save();
 
             $reference = 'TXN-' . strtoupper(str()->random(12));
 
             $debitTxn = Transaction::create([
                 'reference' => $reference . '-D',
-                'user_id' => $sender->id,
+                'user_id' => $lockedSender->id,
                 'transaction_category_id' => $transferCategory?->id,
-                'recipient_user_id' => $recipient->id,
+                'recipient_user_id' => $lockedRecipient->id,
                 'type' => 'debit',
                 'channel' => 'app',
                 'currency' => 'NGN',
@@ -322,13 +329,13 @@ class TransferController extends Controller
                 'total_amount' => $totalAmount,
                 'ngn_balance_before' => $senderBalanceBefore,
                 'ngn_balance_after' => $senderBalanceAfter,
-                'usd_balance_before' => $sender->usd_balance,
-                'usd_balance_after' => $sender->usd_balance,
+                'usd_balance_before' => $lockedSender->usd_balance,
+                'usd_balance_after' => $lockedSender->usd_balance,
                 'status' => 'successful',
                 'initiated_at' => now(),
                 'completed_at' => now(),
                 'provider' => 'internal_wallet_transfer',
-                'narration' => $data['narration'] ?? "Transfer to @{$recipient->username}",
+                'narration' => $data['narration'] ?? "Transfer to @{$lockedRecipient->username}",
                 'ip_address' => $request->ip(),
             ]);
 
@@ -336,24 +343,24 @@ class TransferController extends Controller
 
             $creditTxn = Transaction::create([
                 'reference' => $reference . '-C',
-                'user_id' => $recipient->id,
+                'user_id' => $lockedRecipient->id,
                 'transaction_category_id' => $transferCategory?->id,
                 'type' => 'credit',
-                'sender_user_id' => $sender->id,
+                'sender_user_id' => $lockedSender->id,
                 'channel' => 'app',
                 'currency' => 'NGN',
                 'amount' => $amount,
-                'fee' => 0,
+                'fee' => '0.00',
                 'total_amount' => $amount,
                 'ngn_balance_before' => $recipientBalanceBefore,
                 'ngn_balance_after' => $recipientBalanceAfter,
-                'usd_balance_before' => $recipient->usd_balance,
-                'usd_balance_after' => $recipient->usd_balance,
+                'usd_balance_before' => $lockedRecipient->usd_balance,
+                'usd_balance_after' => $lockedRecipient->usd_balance,
                 'status' => 'successful',
                 'initiated_at' => now(),
                 'completed_at' => now(),
                 'provider' => 'internal_wallet_transfer',
-                'narration' => "Received from @{$sender->username}",
+                'narration' => "Received from @{$lockedSender->username}",
             ]);
 
             app(TransactionHashService::class)->chainAndSave($creditTxn);
@@ -387,13 +394,15 @@ class TransferController extends Controller
      * Lets the sending UI look up a username before confirming — mirrors
      * resolveAccount() for external transfers, so the Flutter screen can
      * show "Sending to [Full Name] (@username)" before the user confirms.
+     *
+     * Rate-limit this route (see routes/api.php) — it can be used to check
+     * whether usernames exist.
      */
     public function resolveUser(Request $request)
     {
-
         $user = $request->user();
 
-        $request->validate(['username' => ['required', 'string']]);
+        $request->validate(['username' => ['required', 'string', 'max:50']]);
 
         $recipient = User::where('username', $request->input('username'))->first();
 
@@ -403,15 +412,15 @@ class TransferController extends Controller
             ]);
         }
 
-        if ($recipient->tier < 1) {
+        if ($recipient->id === $user->id) {
             throw ValidationException::withMessages([
-                'username' => ['This user has not verified their identity and cannot receive money yet.'],
+                'username' => ['You cannot send money to yourself.'],
             ]);
         }
 
-        if($recipient->username == $user->username){
+        if ($recipient->tier < 1) {
             throw ValidationException::withMessages([
-                'username' => ['You cannot send money to yourself.'],
+                'username' => ['This user has not verified their identity and cannot receive money yet.'],
             ]);
         }
 
@@ -434,16 +443,6 @@ class TransferController extends Controller
         ]);
     }
 
-    private function calculateFee(float $amount): float
-    {
-        // Simple flat-tier fee structure — adjust to match your real
-        // pricing once decided. This is a reasonable placeholder.
-        if ($amount <= 5000) return 10.00;
-        if ($amount <= 50000) return 25.00;
-        return 50.00;
-    }
-
-
     public function recentUserRecipients(Request $request)
     {
         $recipients = Transaction::where('user_id', $request->user()->id)
@@ -451,6 +450,7 @@ class TransferController extends Controller
             ->where('type', 'debit')
             ->with('recipientUser')
             ->orderByDesc('id')
+            ->limit(100)
             ->get()
             ->pluck('recipientUser')
             ->filter()
@@ -465,15 +465,16 @@ class TransferController extends Controller
         return response()->json(['recipients' => $recipients]);
     }
 
-
     public function favorites(Request $request)
     {
         $user = $request->user();
 
-        $bankFavorites = \App\Models\FavoriteBeneficiary::where('user_id', $user->id)
+        $bankFavorites = FavoriteBeneficiary::where('user_id', $user->id)
             ->whereNotNull('beneficiary_id')
             ->with('beneficiary')
             ->get()
+            ->filter(fn ($f) => $f->beneficiary !== null)
+            ->values()
             ->map(fn ($f) => [
                 'favorite_id' => $f->id,
                 'account_name' => $f->beneficiary->account_name,
@@ -482,10 +483,12 @@ class TransferController extends Controller
                 'bank_code' => $f->beneficiary->bank_code,
             ]);
 
-        $userFavorites = \App\Models\FavoriteBeneficiary::where('user_id', $user->id)
+        $userFavorites = FavoriteBeneficiary::where('user_id', $user->id)
             ->whereNotNull('favorite_user_id')
             ->with('favoriteUser')
             ->get()
+            ->filter(fn ($f) => $f->favoriteUser !== null)
+            ->values()
             ->map(fn ($f) => [
                 'favorite_id' => $f->id,
                 'username' => $f->favoriteUser->username,
@@ -502,15 +505,16 @@ class TransferController extends Controller
     {
         $data = $request->validate([
             'account_number' => ['required', 'digits:10'],
-            'bank_code' => ['required', 'string'],
+            'bank_code' => ['required', 'string', 'max:20'],
         ]);
 
-        $beneficiary = \App\Models\Beneficiary::where('user_id', $request->user()->id)
+        // Only beneficiaries this user has actually paid can be favourited.
+        $beneficiary = Beneficiary::where('user_id', $request->user()->id)
             ->where('account_number', $data['account_number'])
             ->where('bank_code', $data['bank_code'])
             ->firstOrFail();
 
-        $favorite = \App\Models\FavoriteBeneficiary::firstOrCreate([
+        $favorite = FavoriteBeneficiary::firstOrCreate([
             'user_id' => $request->user()->id,
             'beneficiary_id' => $beneficiary->id,
         ]);
@@ -520,11 +524,18 @@ class TransferController extends Controller
 
     public function addUserFavorite(Request $request)
     {
-        $data = $request->validate(['username' => ['required', 'string', 'exists:users,username']]);
+        $data = $request->validate(['username' => ['required', 'string', 'max:50']]);
 
-        $favoriteUser = \App\Models\User::where('username', $data['username'])->firstOrFail();
+        $favoriteUser = User::where('username', $data['username'])->first();
 
-        $favorite = \App\Models\FavoriteBeneficiary::firstOrCreate([
+        // Same generic message whether the user doesn't exist or is yourself.
+        if (!$favoriteUser || $favoriteUser->id === $request->user()->id) {
+            throw ValidationException::withMessages([
+                'username' => ['This user cannot be added to favorites.'],
+            ]);
+        }
+
+        $favorite = FavoriteBeneficiary::firstOrCreate([
             'user_id' => $request->user()->id,
             'favorite_user_id' => $favoriteUser->id,
         ]);
@@ -534,13 +545,80 @@ class TransferController extends Controller
 
     public function removeFavorite(Request $request, $favoriteId)
     {
-        \App\Models\FavoriteBeneficiary::where('user_id', $request->user()->id)
+        // Scoped to the logged-in user — another user's favourite can't be deleted.
+        FavoriteBeneficiary::where('user_id', $request->user()->id)
             ->where('id', $favoriteId)
             ->delete();
 
         return response()->json(['message' => 'Removed from favorites.']);
     }
 
+    // ------------------------------------------------------------------
+    // Helpers
+    // ------------------------------------------------------------------
 
-    
+    /**
+     * Transaction PIN check with lockout — shared by send() and sendToUser().
+     * Same pattern as PinController::verify().
+     */
+    private function assertValidPin(User $user, string $pin): void
+    {
+        $lockoutKey = "pin_lockout_until_{$user->id}";
+        $attemptsKey = "pin_attempts_{$user->id}";
+        $lockedUntil = cache()->get($lockoutKey);
+
+        if ($lockedUntil && now()->lessThan($lockedUntil)) {
+            $secondsLeft = (int) now()->diffInSeconds($lockedUntil);
+            throw ValidationException::withMessages([
+                'pin' => ["Too many attempts. Try again in {$secondsLeft} seconds."],
+            ]);
+        }
+
+        if (!$user->pin || !Hash::check($pin, $user->pin)) {
+            $attempts = cache()->increment($attemptsKey);
+            cache()->put($attemptsKey, $attempts, now()->addMinutes(self::PIN_LOCKOUT_MINUTES));
+
+            if ($attempts >= self::PIN_MAX_ATTEMPTS) {
+                cache()->put($lockoutKey, now()->addMinutes(self::PIN_LOCKOUT_MINUTES), now()->addMinutes(self::PIN_LOCKOUT_MINUTES));
+                cache()->forget($attemptsKey);
+
+                ActivityLogger::log(
+                    userId: $user->id,
+                    action: 'pin_locked_out',
+                    description: 'Transaction PIN locked after too many failed attempts.',
+                    request: request(),
+                    subject: $user,
+                );
+
+                throw ValidationException::withMessages([
+                    'pin' => ['Too many attempts. Please try again in ' . self::PIN_LOCKOUT_MINUTES . ' minutes.'],
+                ]);
+            }
+
+            $remaining = self::PIN_MAX_ATTEMPTS - $attempts;
+            throw ValidationException::withMessages([
+                'pin' => ["Incorrect PIN. {$remaining} attempt" . ($remaining === 1 ? '' : 's') . ' left.'],
+            ]);
+        }
+
+        cache()->forget($attemptsKey);
+        cache()->forget($lockoutKey);
+    }
+
+    /**
+     * Normalise any numeric value to a 2-decimal string for bcmath.
+     */
+    private function money(mixed $value): string
+    {
+        return number_format((float) $value, 2, '.', '');
+    }
+
+    private function calculateFee(float $amount): float
+    {
+        // Simple flat-tier fee structure — adjust to match your real
+        // pricing once decided. This is a reasonable placeholder.
+        if ($amount <= 5000) return 10.00;
+        if ($amount <= 50000) return 25.00;
+        return 50.00;
+    }
 }

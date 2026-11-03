@@ -1,0 +1,33 @@
+{
+    "type": "electricity",
+    "token": null,
+    "profit": 75,
+    "address": "DEEPER LIFE ROAD  A RANGE  MAPR:21020.4/63061.32 (KCT1:29008870539206759986, KCT2:48230590599484977411)",
+    "vfd_ref": "TXN-ELEC-6HOIMEXISE",
+    "disco_id": 6,
+    "disco_name": "Port Harcourt Electric",
+    "meter_type": "PREPAID",
+    "disco_label": "Port Harcourt Electric",
+    "meter_number": "25114123588",
+    "customer_name": "IMORU VICTOR OJEIFO",
+    "meter_type_id": "1",
+    "provider_response": {
+        "id": 1547,
+        "ident": "20261014235708401474115222c7a0c8e-0f38-4838-ab87-d352d505f9c5",
+        "token": "",
+        "Status": "successful",
+        "amount": "5000",
+        "package": "Port Harcourt Electric",
+        "MeterType": "PREPAID",
+        "disco_name": 6,
+        "create_date": "2026-10-14T23:57:09.240466",
+        "paid_amount": "5030.0",
+        "meter_number": "25114123588",
+        "balance_after": "26679.0",
+        "customer_name": null,
+        "Customer_Phone": null,
+        "balance_before": "31679.0",
+        "customer_address": null
+    },
+    "external_reference": "20261014235708401474115222c7a0c8e-0f38-4838-ab87-d352d505f9c5"
+}
