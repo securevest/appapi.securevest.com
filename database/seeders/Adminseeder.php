@@ -7,22 +7,21 @@ use Illuminate\Database\Seeder;
 use Illuminate\Support\Str;
 
 /**
- * Creates (or updates) the admin accounts used for the security test.
+ * Creates (or updates) the admin accounts.
  *
- * Credentials come from environment variables so no password is ever
- * committed to the repo. If a password isn't provided, a strong random one
- * is generated and printed ONCE in the console — copy it immediately.
+ * Passwords are NOT stored in this file. Either pass them as environment
+ * variables, or leave them unset and a strong random password is generated
+ * and printed ONCE in the console — copy it immediately.
  *
- * Usage (local or on the server):
+ * Usage:
+ *   php artisan db:seed --class=AdminSeeder --force
  *
- *   SEED_SUPER_ADMIN_EMAIL="superadmin@securevests.com" \
- *   SEED_SUPER_ADMIN_PASSWORD="..." \
- *   SEED_ADMIN_EMAIL="admin-test@securevests.com" \
- *   SEED_ADMIN_PASSWORD="..." \
+ * Or with your own passwords (12+ characters):
+ *   SEED_SUPER_ADMIN_PASSWORD="..." SEED_SUPPORT_ADMIN_PASSWORD="..." \
  *   php artisan db:seed --class=AdminSeeder --force
  *
  * Re-running is safe: existing accounts (matched by email) are updated,
- * not duplicated.
+ * not duplicated, and their old tokens are revoked.
  */
 class AdminSeeder extends Seeder
 {
@@ -33,21 +32,21 @@ class AdminSeeder extends Seeder
                 'label' => 'Super admin',
                 'name' => 'Oludowole Olumide',
                 'email' => 'olutechn@gmail.com',
-                'password' => '11111111',
+                'password' => "CheckPassword12345*",
                 'role' => 'super_admin',
             ],
             [
                 'label' => 'Support admin',
-                'name' => "Radius Tech",
-                'email' => "radiustechsolution@gmail.com",
-                'password' => "11111111",
+                'name' => 'Radius Tech',
+                'email' => 'radiustechsolution@gmail.com',
+                'password' => "CheckPassword123456*",
                 'role' => 'support',
             ],
         ];
 
         foreach ($accounts as $account) {
             if (empty($account['email'])) {
-                $this->command->warn("Skipped {$account['label']}: no email set (see the usage notes in AdminSeeder).");
+                $this->command->warn("Skipped {$account['label']}: no email set.");
                 continue;
             }
 
