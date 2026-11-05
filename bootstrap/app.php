@@ -19,15 +19,19 @@ return Application::configure(basePath: dirname(__DIR__))
         health: '/up',
     )
     ->withMiddleware(function (Middleware $middleware) {
-        // Trust the AWS load balancer / Elastic Beanstalk nginx in front of
-        // the container, so $request->ip() is the real client IP (from
-        // X-Forwarded-For) instead of the Docker gateway 172.17.0.1.
+        // Request path: client -> AWS load balancer (VPC 172.31.x.x)
+        // -> Elastic Beanstalk nginx on the host -> Docker container (172.17.x.x).
         //
-        // '*' is safe ONLY while the EC2 instance accepts web traffic from the
-        // load balancer alone (instance security group: port 80 from the
-        // load balancer's security group, not 0.0.0.0/0).
+        // Trust every proxy hop on private networks so $request->ip() is the
+        // real client IP from X-Forwarded-For. Public IPs are never trusted,
+        // so a client can't spoof its IP by sending its own X-Forwarded-For.
         $middleware->trustProxies(
-            at: '*',
+            at: [
+                '10.0.0.0/8',
+                '172.16.0.0/12',   // covers the AWS default VPC (172.31.x.x) and Docker (172.17.x.x)
+                '192.168.0.0/16',
+                '127.0.0.1',
+            ],
             headers: Request::HEADER_X_FORWARDED_FOR
                 | Request::HEADER_X_FORWARDED_HOST
                 | Request::HEADER_X_FORWARDED_PORT
