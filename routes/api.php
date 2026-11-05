@@ -85,7 +85,8 @@ Route::middleware('app.origin')->group(function () {
         Route::get('transfer/favorites', [TransferController::class, 'favorites']);
         Route::post('transfer/favorites/bank', [TransferController::class, 'addBankFavorite'])->middleware('throttle:lookups');
         Route::post('transfer/favorites/user', [TransferController::class, 'addUserFavorite'])->middleware('throttle:lookups');
-        Route::delete('transfer/favorites/{favoriteId}', [TransferController::class, 'removeFavorite']);
+        // Route::delete('transfer/favorites/{favoriteId}', [TransferController::class, 'removeFavorite']);
+        Route::delete('transfer/favorites/{favoriteId}', [TransferController::class, 'removeFavorite'])->whereNumber('favoriteId');
 
         // Transactions — read-only
         Route::get('transactions/recent', [TransactionController::class, 'recent']);
