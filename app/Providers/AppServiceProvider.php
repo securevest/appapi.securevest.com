@@ -7,6 +7,7 @@ use Illuminate\Http\Request;
 use Illuminate\Support\Facades\RateLimiter;
 use Illuminate\Support\ServiceProvider;
 use Illuminate\Support\Str;
+use Illuminate\Validation\Rules\Password;
 
 class AppServiceProvider extends ServiceProvider
 {
@@ -14,6 +15,18 @@ class AppServiceProvider extends ServiceProvider
 
     public function boot(): void
     {
+        /*
+         * Password policy, used everywhere via Password::defaults()
+         * (registration, password reset, password change). Fixes AUTH-05.
+         * In production: 8+ characters, upper + lower case, a number, a symbol,
+         * and not found in known data breaches (haveibeenpwned range API).
+         */
+        Password::defaults(function () {
+            $rule = Password::min(8)->letters()->mixedCase()->numbers()->symbols();
+
+            return $this->app->isProduction() ? $rule->uncompromised() : $rule;
+        });
+
         /*
          * Rate limits.
          *
@@ -27,12 +40,15 @@ class AppServiceProvider extends ServiceProvider
          *    like it comes from the Docker gateway IP).
          */
 
-        // Password login: per account+IP, and per IP across accounts.
+        // Password login: per account+IP, per account per hour, and per IP across accounts.
         RateLimiter::for('login', function (Request $request) {
             $identifier = Str::lower((string) $request->input('identifier'));
 
             return [
                 Limit::perMinute(5)->by('login|' . $identifier . '|' . $request->ip()),
+                // Hourly cap per account, whatever the IP — slows long-running
+                // password guessing against one account (AUTH-01a).
+                Limit::perHour(20)->by('login-hour|' . $identifier),
                 Limit::perMinute(20)->by('login-ip|' . $request->ip()),
             ];
         });

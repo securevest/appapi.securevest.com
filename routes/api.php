@@ -85,8 +85,8 @@ Route::middleware('app.origin')->group(function () {
         Route::get('transfer/favorites', [TransferController::class, 'favorites']);
         Route::post('transfer/favorites/bank', [TransferController::class, 'addBankFavorite'])->middleware('throttle:lookups');
         Route::post('transfer/favorites/user', [TransferController::class, 'addUserFavorite'])->middleware('throttle:lookups');
-        // Route::delete('transfer/favorites/{favoriteId}', [TransferController::class, 'removeFavorite']);
-        Route::delete('transfer/favorites/{favoriteId}', [TransferController::class, 'removeFavorite'])->whereNumber('favoriteId');
+        Route::delete('transfer/favorites/{favoriteId}', [TransferController::class, 'removeFavorite'])
+            ->whereNumber('favoriteId'); // non-numeric IDs -> 404 instead of a 500
 
         // Transactions — read-only
         Route::get('transactions/recent', [TransactionController::class, 'recent']);
@@ -129,7 +129,9 @@ Route::middleware('app.origin')->group(function () {
 
 // ADMIN
 Route::prefix('admin')->group(function () {
+    // Two-step admin sign-in: password -> emailed code (AUTH-07).
     Route::post('login', [AdminAuthController::class, 'login'])->middleware('throttle:admin-login');
+    Route::post('login/verify', [AdminAuthController::class, 'verifyLogin'])->middleware('throttle:admin-login');
 
     Route::middleware(['auth:sanctum', 'is.admin', 'throttle:api-user'])->group(function () {
         Route::post('logout', [AdminAuthController::class, 'logout']);

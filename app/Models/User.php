@@ -74,45 +74,6 @@ use Laravel\Sanctum\HasApiTokens;
  * @method static \Illuminate\Database\Eloquent\Builder<static>|User newQuery()
  * @method static \Illuminate\Database\Eloquent\Builder<static>|User onlyTrashed()
  * @method static \Illuminate\Database\Eloquent\Builder<static>|User query()
- * @method static \Illuminate\Database\Eloquent\Builder<static>|User whereAddressLine($value)
- * @method static \Illuminate\Database\Eloquent\Builder<static>|User whereAddressVerifiedAt($value)
- * @method static \Illuminate\Database\Eloquent\Builder<static>|User whereBvn($value)
- * @method static \Illuminate\Database\Eloquent\Builder<static>|User whereBvnVerifiedAt($value)
- * @method static \Illuminate\Database\Eloquent\Builder<static>|User whereCity($value)
- * @method static \Illuminate\Database\Eloquent\Builder<static>|User whereCountry($value)
- * @method static \Illuminate\Database\Eloquent\Builder<static>|User whereCreatedAt($value)
- * @method static \Illuminate\Database\Eloquent\Builder<static>|User whereDateOfBirth($value)
- * @method static \Illuminate\Database\Eloquent\Builder<static>|User whereDeletedAt($value)
- * @method static \Illuminate\Database\Eloquent\Builder<static>|User whereDeviceToken($value)
- * @method static \Illuminate\Database\Eloquent\Builder<static>|User whereEmail($value)
- * @method static \Illuminate\Database\Eloquent\Builder<static>|User whereEmailVerifiedAt($value)
- * @method static \Illuminate\Database\Eloquent\Builder<static>|User whereFirstName($value)
- * @method static \Illuminate\Database\Eloquent\Builder<static>|User whereGender($value)
- * @method static \Illuminate\Database\Eloquent\Builder<static>|User whereId($value)
- * @method static \Illuminate\Database\Eloquent\Builder<static>|User whereLastLoginAt($value)
- * @method static \Illuminate\Database\Eloquent\Builder<static>|User whereLastName($value)
- * @method static \Illuminate\Database\Eloquent\Builder<static>|User whereNgnBalance($value)
- * @method static \Illuminate\Database\Eloquent\Builder<static>|User whereNin($value)
- * @method static \Illuminate\Database\Eloquent\Builder<static>|User whereNinVerifiedAt($value)
- * @method static \Illuminate\Database\Eloquent\Builder<static>|User whereOtpAttempts($value)
- * @method static \Illuminate\Database\Eloquent\Builder<static>|User whereOtpCode($value)
- * @method static \Illuminate\Database\Eloquent\Builder<static>|User whereOtpExpiresAt($value)
- * @method static \Illuminate\Database\Eloquent\Builder<static>|User whereOtpPurpose($value)
- * @method static \Illuminate\Database\Eloquent\Builder<static>|User wherePassword($value)
- * @method static \Illuminate\Database\Eloquent\Builder<static>|User wherePhoneNumber($value)
- * @method static \Illuminate\Database\Eloquent\Builder<static>|User wherePhoneVerifiedAt($value)
- * @method static \Illuminate\Database\Eloquent\Builder<static>|User wherePin($value)
- * @method static \Illuminate\Database\Eloquent\Builder<static>|User wherePinSetAt($value)
- * @method static \Illuminate\Database\Eloquent\Builder<static>|User whereProfilePhotoUrl($value)
- * @method static \Illuminate\Database\Eloquent\Builder<static>|User whereReferralCode($value)
- * @method static \Illuminate\Database\Eloquent\Builder<static>|User whereReferredBy($value)
- * @method static \Illuminate\Database\Eloquent\Builder<static>|User whereRememberToken($value)
- * @method static \Illuminate\Database\Eloquent\Builder<static>|User whereState($value)
- * @method static \Illuminate\Database\Eloquent\Builder<static>|User whereStatus($value)
- * @method static \Illuminate\Database\Eloquent\Builder<static>|User whereTier($value)
- * @method static \Illuminate\Database\Eloquent\Builder<static>|User whereUpdatedAt($value)
- * @method static \Illuminate\Database\Eloquent\Builder<static>|User whereUsdBalance($value)
- * @method static \Illuminate\Database\Eloquent\Builder<static>|User whereUsername($value)
  * @method static \Illuminate\Database\Eloquent\Builder<static>|User withTrashed(bool $withTrashed = true)
  * @method static \Illuminate\Database\Eloquent\Builder<static>|User withoutTrashed()
  * @mixin \Eloquent
@@ -134,13 +95,29 @@ class User extends Authenticatable
         'referred_by',
     ];
 
+    /**
+     * Never sent to the app in any JSON response.
+     *
+     * Secrets (password, PIN, NIN, BVN, OTP) plus internal bookkeeping fields
+     * the app has no use for (OTP state, push token, soft-delete marker,
+     * referrer's internal user ID). Fixes finding API-06.
+     */
     protected $hidden = [
+        // Secrets
         'password',
         'pin',
         'nin',
         'bvn',
         'otp_code',
         'remember_token',
+
+        // Internal state
+        'otp_expires_at',
+        'otp_purpose',
+        'otp_attempts',
+        'device_token',
+        'referred_by',
+        'deleted_at',
     ];
 
     protected function casts(): array
@@ -219,6 +196,4 @@ class User extends Authenticatable
 
         return $code;
     }
-
-    
 }
