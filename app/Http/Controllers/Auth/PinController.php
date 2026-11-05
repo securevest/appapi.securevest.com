@@ -6,10 +6,20 @@ use App\Http\Controllers\Controller;
 use App\Http\Requests\Auth\CreatePinRequest;
 use App\Http\Requests\Auth\VerifyPinRequest;
 use App\Services\ActivityLogger;
-use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Validation\ValidationException;
 
+/**
+ * Security changes:
+ *  - create() only works when NO PIN exists yet. Previously it silently
+ *    replaced an existing PIN with nothing but a login token, bypassing the
+ *    OTP-protected account/pin/change flow (finding AUTHZ-08).
+ *  - verify() stores the lockout expiry as a Unix timestamp (int) instead of
+ *    a Carbon object. The cache doesn't unserialize objects, so the old code
+ *    crashed with a 500 during a lockout (finding TXN-01b).
+ *  - Lockout keys are shared with TransferController, so a lockout from
+ *    either place applies to both.
+ */
 class PinController extends Controller
 {
     private const MAX_ATTEMPTS = 5;
@@ -19,7 +29,18 @@ class PinController extends Controller
     {
         $user = $request->user();
 
-        $isUpdate = (bool) $user->pin;
+        if ($user->pin) {
+            ActivityLogger::log(
+                userId: $user->id,
+                action: 'pin_create_blocked',
+                description: 'Attempt to overwrite an existing PIN via pin/create was blocked',
+                request: $request,
+            );
+
+            throw ValidationException::withMessages([
+                'pin' => ['A PIN is already set on this account. Use "Change PIN" to update it.'],
+            ]);
+        }
 
         $user->forceFill([
             'pin' => Hash::make($request->validated()['pin']),
@@ -28,13 +49,13 @@ class PinController extends Controller
 
         ActivityLogger::log(
             userId: $user->id,
-            action: $isUpdate ? 'pin_updated' : 'pin_created',
-            description: $isUpdate ? 'User updated their transaction PIN' : 'User set a transaction PIN',
+            action: 'pin_created',
+            description: 'User set a transaction PIN',
             request: $request,
         );
 
         return response()->json([
-            'message' => $isUpdate ? 'PIN updated successfully.' : 'PIN created successfully.',
+            'message' => 'PIN created successfully.',
         ]);
     }
 
@@ -49,10 +70,13 @@ class PinController extends Controller
         }
 
         $lockoutKey = "pin_lockout_until_{$user->id}";
-        $lockedUntil = cache()->get($lockoutKey);
+        $attemptsKey = "pin_attempts_{$user->id}";
 
-        if ($lockedUntil && now()->lessThan($lockedUntil)) {
-            $secondsLeft = now()->diffInSeconds($lockedUntil);
+        // Plain Unix timestamp (int) — never a Carbon object in the cache.
+        $lockedUntil = (int) cache()->get($lockoutKey, 0);
+
+        if ($lockedUntil > now()->getTimestamp()) {
+            $secondsLeft = $lockedUntil - now()->getTimestamp();
 
             throw ValidationException::withMessages([
                 'pin' => ["Too many attempts. Try again in {$secondsLeft} seconds."],
@@ -60,7 +84,6 @@ class PinController extends Controller
         }
 
         if (!Hash::check($request->validated()['pin'], $user->pin)) {
-            $attemptsKey = "pin_attempts_{$user->id}";
             $attempts = cache()->increment($attemptsKey);
             cache()->put($attemptsKey, $attempts, now()->addMinutes(self::LOCKOUT_MINUTES));
 
@@ -72,8 +95,19 @@ class PinController extends Controller
             );
 
             if ($attempts >= self::MAX_ATTEMPTS) {
-                cache()->put($lockoutKey, now()->addMinutes(self::LOCKOUT_MINUTES), now()->addMinutes(self::LOCKOUT_MINUTES));
+                cache()->put(
+                    $lockoutKey,
+                    now()->addMinutes(self::LOCKOUT_MINUTES)->getTimestamp(),
+                    now()->addMinutes(self::LOCKOUT_MINUTES),
+                );
                 cache()->forget($attemptsKey);
+
+                ActivityLogger::log(
+                    userId: $user->id,
+                    action: 'pin_locked_out',
+                    description: 'Transaction PIN locked after too many failed attempts.',
+                    request: $request,
+                );
 
                 throw ValidationException::withMessages([
                     'pin' => ['Too many attempts. Please try again in ' . self::LOCKOUT_MINUTES . ' minutes.'],
@@ -86,8 +120,8 @@ class PinController extends Controller
             ]);
         }
 
-        // Success — clear any attempt counters
-        cache()->forget("pin_attempts_{$user->id}");
+        // Success — clear any attempt counters.
+        cache()->forget($attemptsKey);
         cache()->forget($lockoutKey);
 
         ActivityLogger::log(

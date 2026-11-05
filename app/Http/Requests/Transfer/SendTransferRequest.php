@@ -12,10 +12,15 @@ class SendTransferRequest extends FormRequest
     {
         return [
             'account_number' => ['required', 'digits:10'],
-            'bank_code' => ['required', 'string'],
-            'account_name' => ['required', 'string'],
-            'bank_name' => ['required', 'string'],
-            'amount' => ['required', 'numeric', 'min:100'],
+            'bank_code' => ['required', 'string', 'max:20'],
+            'account_name' => ['required', 'string', 'max:150'],
+            'bank_name' => ['required', 'string', 'max:150'],
+
+            // At most 2 decimal places (kobo) — fixes TXN-02a, where 100.001
+            // was accepted and silently rounded. The upper bound is a sanity
+            // cap; tier limits are enforced separately in the controller.
+            'amount' => ['required', 'numeric', 'decimal:0,2', 'min:100', 'max:100000000'],
+
             'narration' => ['nullable', 'string', 'max:255'],
             'pin' => ['required', 'digits:4'],
         ];
