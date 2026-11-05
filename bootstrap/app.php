@@ -6,6 +6,7 @@ use App\Http\Middleware\EnsureIdempotency;
 use App\Http\Middleware\EnsureIsAdmin;
 use App\Http\Middleware\EnsureIsSuperAdmin;
 use App\Http\Middleware\EnsureRequestFromApp;
+use App\Http\Middleware\SecurityHeaders;
 use Illuminate\Foundation\Application;
 use Illuminate\Foundation\Configuration\Exceptions;
 use Illuminate\Foundation\Configuration\Middleware;
@@ -38,6 +39,9 @@ return Application::configure(basePath: dirname(__DIR__))
                 | Request::HEADER_X_FORWARDED_PROTO
                 | Request::HEADER_X_FORWARDED_AWS_ELB,
         );
+
+        // Security headers on every response (HSTS, nosniff, no X-Powered-By, ...).
+        $middleware->append(SecurityHeaders::class);
 
         $middleware->redirectGuestsTo(fn () => null);
 
