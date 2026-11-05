@@ -565,10 +565,14 @@ class TransferController extends Controller
     {
         $lockoutKey = "pin_lockout_until_{$user->id}";
         $attemptsKey = "pin_attempts_{$user->id}";
-        $lockedUntil = cache()->get($lockoutKey);
 
-        if ($lockedUntil && now()->lessThan($lockedUntil)) {
-            $secondsLeft = (int) now()->diffInSeconds($lockedUntil);
+        // The lockout expiry is stored as a plain Unix timestamp (int), never
+        // a Carbon object: the cache is configured not to unserialize objects,
+        // so a stored Carbon comes back as __PHP_Incomplete_Class.
+        $lockedUntil = (int) cache()->get($lockoutKey, 0);
+
+        if ($lockedUntil > now()->getTimestamp()) {
+            $secondsLeft = $lockedUntil - now()->getTimestamp();
             throw ValidationException::withMessages([
                 'pin' => ["Too many attempts. Try again in {$secondsLeft} seconds."],
             ]);
@@ -579,7 +583,11 @@ class TransferController extends Controller
             cache()->put($attemptsKey, $attempts, now()->addMinutes(self::PIN_LOCKOUT_MINUTES));
 
             if ($attempts >= self::PIN_MAX_ATTEMPTS) {
-                cache()->put($lockoutKey, now()->addMinutes(self::PIN_LOCKOUT_MINUTES), now()->addMinutes(self::PIN_LOCKOUT_MINUTES));
+                cache()->put(
+                    $lockoutKey,
+                    now()->addMinutes(self::PIN_LOCKOUT_MINUTES)->getTimestamp(),
+                    now()->addMinutes(self::PIN_LOCKOUT_MINUTES),
+                );
                 cache()->forget($attemptsKey);
 
                 ActivityLogger::log(
