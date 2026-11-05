@@ -10,36 +10,123 @@ use Illuminate\Support\Str;
 
 class AppServiceProvider extends ServiceProvider
 {
-    
     public function register(): void {}
 
     public function boot(): void
     {
+        /*
+         * Rate limits.
+         *
+         * Rules of thumb used below:
+         *  - Anything an authenticated user does is keyed by USER ID, so one
+         *    user can never use up another user's allowance.
+         *  - Unauthenticated endpoints are keyed by the account being targeted
+         *    (email / identifier) + IP, plus a wider per-IP cap.
+         *  - Per-IP limits only work because bootstrap/app.php trusts the load
+         *    balancer's X-Forwarded-For header (otherwise every request looks
+         *    like it comes from the Docker gateway IP).
+         */
 
-        // Login: keyed by identifier + IP, so an attacker rotating IPs
-        // still gets throttled per-account, and someone hammering one IP
-        // across many accounts still gets throttled per-IP too.
-
+        // Password login: per account+IP, and per IP across accounts.
         RateLimiter::for('login', function (Request $request) {
-            $identifierKey = Str::lower((string) $request->input('identifier'));
+            $identifier = Str::lower((string) $request->input('identifier'));
 
             return [
-                Limit::perMinute(5)->by($identifierKey . '|' . $request->ip()),
-                Limit::perMinute(20)->by($request->ip()),
+                Limit::perMinute(5)->by('login|' . $identifier . '|' . $request->ip()),
+                Limit::perMinute(20)->by('login-ip|' . $request->ip()),
+            ];
+        });
+
+        // Admin login: separate bucket, keyed by the admin email.
+        RateLimiter::for('admin-login', function (Request $request) {
+            $email = Str::lower((string) $request->input('email'));
+
+            return [
+                Limit::perMinute(5)->by('admin-login|' . $email . '|' . $request->ip()),
+                Limit::perHour(20)->by('admin-login-email|' . $email),
+                Limit::perMinute(10)->by('admin-login-ip|' . $request->ip()),
+            ];
+        });
+
+        // OTP verification (login/verify, otp/verify, password/verify-otp,
+        // password/reset): keyed by the target email so OTPs can't be brute
+        // forced by rotating IPs, plus a per-IP cap.
+        RateLimiter::for('otp-verify', function (Request $request) {
+            $email = Str::lower((string) ($request->input('email') ?? $request->input('identifier')));
+
+            return [
+                Limit::perMinute(5)->by('otp-verify|' . $email),
+                Limit::perHour(20)->by('otp-verify-hour|' . $email),
+                Limit::perMinute(20)->by('otp-verify-ip|' . $request->ip()),
             ];
         });
 
         RateLimiter::for('register', function (Request $request) {
-            return Limit::perMinute(3)->by($request->ip());
+            return Limit::perMinute(3)->by('register|' . $request->ip());
         });
 
+        // Sending OTPs (SMS/email cost money): per target + per IP. For
+        // authenticated "request-otp" routes, also per user.
         RateLimiter::for('otp-send', function (Request $request) {
+            $target = Str::lower((string) ($request->input('email') ?? $request->input('identifier') ?? ''));
+            $limits = [
+                Limit::perMinute(1)->by('otp-send|' . $target . '|' . ($request->user()?->id ?? 'guest')), // matches the 30s cooldown
+                Limit::perMinute(10)->by('otp-send-ip|' . $request->ip()), // stop one IP farming OTPs across many emails
+            ];
+
+            if ($request->user()) {
+                $limits[] = Limit::perHour(10)->by('otp-send-user|' . $request->user()->id);
+            }
+
+            return $limits;
+        });
+
+        // Transaction PIN checks and PIN/password changes: per user.
+        RateLimiter::for('pin', function (Request $request) {
+            return Limit::perMinute(5)->by('pin|' . $this->userKey($request));
+        });
+
+        // Money movement (transfers, bills, savings, cards): per user.
+        RateLimiter::for('transactions', function (Request $request) {
             return [
-                Limit::perMinute(1)->by($request->input('email') . '|send'), // matches the 30s cooldown, rounds up to 1/min
-                Limit::perMinute(10)->by($request->ip()), // stop one IP from farming OTPs across many emails
+                Limit::perMinute(10)->by('txn|' . $this->userKey($request)),
+                Limit::perHour(100)->by('txn-hour|' . $this->userKey($request)),
             ];
         });
 
+        // Lookups that hit paid third-party APIs or reveal whether an account
+        // exists (resolve-account, resolve-user, KYC, meter/IUC validation).
+        RateLimiter::for('lookups', function (Request $request) {
+            return [
+                Limit::perMinute(10)->by('lookup|' . $this->userKey($request)),
+                Limit::perDay(200)->by('lookup-day|' . $this->userKey($request)),
+            ];
+        });
+
+        // KYC calls cost money per request.
+        RateLimiter::for('kyc', function (Request $request) {
+            return [
+                Limit::perMinute(3)->by('kyc|' . $this->userKey($request)),
+                Limit::perDay(10)->by('kyc-day|' . $this->userKey($request)),
+            ];
+        });
+
+        // General authenticated API traffic.
+        RateLimiter::for('api-user', function (Request $request) {
+            return Limit::perMinute(120)->by('api|' . $this->userKey($request));
+        });
     }
 
+    /**
+     * Per-user key when authenticated (works for both User and Admin
+     * models), falling back to IP.
+     */
+    private function userKey(Request $request): string
+    {
+        $user = $request->user();
+
+        return $user
+            ? class_basename($user) . ':' . $user->getAuthIdentifier()
+            : 'ip:' . $request->ip();
+    }
 }

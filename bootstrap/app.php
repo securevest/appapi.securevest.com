@@ -19,7 +19,24 @@ return Application::configure(basePath: dirname(__DIR__))
         health: '/up',
     )
     ->withMiddleware(function (Middleware $middleware) {
+        // Trust the AWS load balancer / Elastic Beanstalk nginx in front of
+        // the container, so $request->ip() is the real client IP (from
+        // X-Forwarded-For) instead of the Docker gateway 172.17.0.1.
+        //
+        // '*' is safe ONLY while the EC2 instance accepts web traffic from the
+        // load balancer alone (instance security group: port 80 from the
+        // load balancer's security group, not 0.0.0.0/0).
+        $middleware->trustProxies(
+            at: '*',
+            headers: Request::HEADER_X_FORWARDED_FOR
+                | Request::HEADER_X_FORWARDED_HOST
+                | Request::HEADER_X_FORWARDED_PORT
+                | Request::HEADER_X_FORWARDED_PROTO
+                | Request::HEADER_X_FORWARDED_AWS_ELB,
+        );
+
         $middleware->redirectGuestsTo(fn () => null);
+
         $middleware->alias([
             'app.origin' => EnsureRequestFromApp::class,
             'account.active' => EnsureAccountIsActive::class,

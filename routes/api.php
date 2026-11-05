@@ -24,92 +24,97 @@ use App\Http\Controllers\TransactionController;
 use App\Http\Controllers\TransferController;
 use Illuminate\Support\Facades\Route;
 
+/*
+ * Rate limiters are defined in App\Providers\AppServiceProvider:
+ *   login, admin-login, otp-verify, register, otp-send   (unauthenticated)
+ *   pin, transactions, lookups, kyc, api-user            (per authenticated user)
+ */
 
-// Every route in this file — authenticated or not — must come from the
+// Every route in this group — authenticated or not — must come from the
 // real mobile app.
 Route::middleware('app.origin')->group(function () {
 
     Route::prefix('auth')->group(function () {
         Route::post('register', [AuthController::class, 'register'])->middleware('throttle:register');
         Route::post('login', [AuthController::class, 'login'])->middleware('throttle:login');
-        Route::post('login/verify', [AuthController::class, 'verifyLoginOtp'])->middleware('throttle:login');
+        Route::post('login/verify', [AuthController::class, 'verifyLoginOtp'])->middleware('throttle:otp-verify');
         Route::post('login/resend-otp', [AuthController::class, 'resendLoginOtp'])->middleware('throttle:otp-send');
 
         Route::post('otp/send', [OtpController::class, 'send'])->middleware('throttle:otp-send');
-        Route::post('otp/verify', [OtpController::class, 'verify'])->middleware('throttle:login');
-        
-        Route::post('password/reset', [PasswordResetController::class, 'reset'])
-                ->middleware('throttle:login');
+        Route::post('otp/verify', [OtpController::class, 'verify'])->middleware('throttle:otp-verify');
 
-        Route::post('password/verify-otp', [PasswordResetController::class, 'verifyOtp'])->middleware('throttle:login');
-        Route::post('password/reset', [PasswordResetController::class, 'reset'])->middleware('throttle:login');
-
+        Route::post('password/verify-otp', [PasswordResetController::class, 'verifyOtp'])->middleware('throttle:otp-verify');
+        Route::post('password/reset', [PasswordResetController::class, 'reset'])->middleware('throttle:otp-verify');
     });
 
-    Route::middleware(['auth:sanctum', 'account.active'])->group(function () {
+    Route::middleware(['auth:sanctum', 'account.active', 'throttle:api-user'])->group(function () {
         Route::post('auth/logout', [AuthController::class, 'logout']);
 
         Route::middleware(['balance.integrity'])->group(function () {
             Route::get('me', [AuthController::class, 'me']);
         });
 
-        Route::post('pin/create', [PinController::class, 'create']);
-        Route::post('pin/verify', [PinController::class, 'verify'])->middleware('throttle:login');
+        // PIN
+        Route::post('pin/create', [PinController::class, 'create'])->middleware('throttle:pin');
+        Route::post('pin/verify', [PinController::class, 'verify'])->middleware('throttle:pin');
 
-        Route::post('kyc/verify-nin', [KycController::class, 'verifyNin']);
-        Route::post('kyc/confirm-nin-otp', [KycController::class, 'confirmNinOtp']);
-        Route::post('kyc/verify-bvn', [KycController::class, 'verifyBvn']);
-        Route::post('kyc/verify-address', [KycController::class, 'verifyAddress']);
+        // KYC (paid third-party calls)
+        Route::middleware('throttle:kyc')->group(function () {
+            Route::post('kyc/verify-nin', [KycController::class, 'verifyNin']);
+            Route::post('kyc/confirm-nin-otp', [KycController::class, 'confirmNinOtp']);
+            Route::post('kyc/verify-bvn', [KycController::class, 'verifyBvn']);
+            Route::post('kyc/verify-address', [KycController::class, 'verifyAddress']);
+        });
         Route::get('wallet/accounts', [KycController::class, 'accounts']);
 
+        // Transfers — read-only
         Route::get('transfer/banks', [TransferController::class, 'banks']);
-        Route::post('transfer/resolve-account', [TransferController::class, 'resolveAccount']);
         Route::get('transfer/recent-beneficiaries', [TransferController::class, 'recentBeneficiaries']);
         Route::get('transfer/limits', [TransferController::class, 'limits']);
-        Route::post('transfer/resolve-user', [TransferController::class, 'resolveUser']);
+        Route::get('transfer/recent-user-recipients', [TransferController::class, 'recentUserRecipients']);
 
+        // Lookups (paid provider calls / account-existence checks)
+        Route::middleware('throttle:lookups')->group(function () {
+            Route::post('transfer/resolve-account', [TransferController::class, 'resolveAccount']);
+            Route::post('transfer/resolve-user', [TransferController::class, 'resolveUser']);
+            Route::post('bills/validate-meter', [BillsController::class, 'validateMeter']);
+            Route::post('bills/validate-iuc', [BillsController::class, 'validateIuc']);
+        });
+
+        // Favourites
+        Route::get('transfer/favorites', [TransferController::class, 'favorites']);
+        Route::post('transfer/favorites/bank', [TransferController::class, 'addBankFavorite'])->middleware('throttle:lookups');
+        Route::post('transfer/favorites/user', [TransferController::class, 'addUserFavorite'])->middleware('throttle:lookups');
+        Route::delete('transfer/favorites/{favoriteId}', [TransferController::class, 'removeFavorite']);
+
+        // Transactions — read-only
         Route::get('transactions/recent', [TransactionController::class, 'recent']);
         Route::get('transactions', [TransactionController::class, 'index']);
         Route::get('transactions/categories', [TransactionController::class, 'categories']);
-        Route::get('transfer/recent-user-recipients', [TransferController::class, 'recentUserRecipients']);
 
-        Route::get('transfer/favorites', [TransferController::class, 'favorites']);
-        Route::post('transfer/favorites/bank', [TransferController::class, 'addBankFavorite']);
-        Route::post('transfer/favorites/user', [TransferController::class, 'addUserFavorite']);
-        Route::delete('transfer/favorites/{favoriteId}', [TransferController::class, 'removeFavorite']);
-
+        // Account security
         Route::post('account/password/request-otp', [AccountSecurityController::class, 'requestPasswordChangeOtp'])
             ->middleware('throttle:otp-send');
-
         Route::post('account/password/change', [AccountSecurityController::class, 'changePassword'])
-            ->middleware('throttle:login');
-
+            ->middleware('throttle:pin');
         Route::post('account/pin/request-otp', [AccountSecurityController::class, 'requestPinChangeOtp'])
             ->middleware('throttle:otp-send');
-
         Route::post('account/pin/change', [AccountSecurityController::class, 'changePin'])
-            ->middleware('throttle:login');
+            ->middleware('throttle:pin');
 
+        // Bills, savings, cards, referrals — read-only
         Route::get('bills/catalog', [BillsController::class, 'catalog']);
-
-        Route::get('savings', [SavingsController::class, 'index']);
-
-        Route::post('bills/validate-meter', [BillsController::class, 'validateMeter']);
-        Route::post('bills/validate-iuc', [BillsController::class, 'validateIuc']);
-
         Route::get('bills/beneficiaries', [BillsController::class, 'beneficiaries']);
-
+        Route::get('savings', [SavingsController::class, 'index']);
         Route::get('cards', [CardsController::class, 'index']);
-
         Route::get('cards/settings', [CardsController::class, 'settings']);
-
         Route::get('cards/{cardRequest}/transaction', [CardsController::class, 'transaction']);
-
         Route::get('referrals', [ReferralController::class, 'show']);
 
-        Route::middleware(['balance.integrity', 'idempotent'])->group(function () {
-            Route::post('transfer/send', [TransferController::class, 'send'])->middleware('throttle:login');
-            Route::post('transfer/send-to-user', [TransferController::class, 'sendToUser'])->middleware('throttle:login');
+        // Money movement: ledger check + idempotency + per-user limit.
+        Route::middleware(['balance.integrity', 'idempotent', 'throttle:transactions'])->group(function () {
+            Route::post('transfer/send', [TransferController::class, 'send']);
+            Route::post('transfer/send-to-user', [TransferController::class, 'sendToUser']);
             Route::post('savings', [SavingsController::class, 'store']);
             Route::post('savings/{plan}/withdraw', [SavingsController::class, 'withdraw']);
             Route::post('savings/{plan}/topup', [SavingsController::class, 'topUp']);
@@ -117,16 +122,15 @@ Route::middleware('app.origin')->group(function () {
             Route::post('cards/request', [CardsController::class, 'store']);
             Route::post('cards/{cardRequest}/topup', [CardsController::class, 'topUp']);
         });
-
     });
-
 });
 
 
 // ADMIN
 Route::prefix('admin')->group(function () {
-    Route::post('login', [AdminAuthController::class, 'login'])->middleware('throttle:login');
-    Route::middleware(['auth:sanctum', 'is.admin'])->group(function () {
+    Route::post('login', [AdminAuthController::class, 'login'])->middleware('throttle:admin-login');
+
+    Route::middleware(['auth:sanctum', 'is.admin', 'throttle:api-user'])->group(function () {
         Route::post('logout', [AdminAuthController::class, 'logout']);
         Route::get('me', [AdminAuthController::class, 'me']);
 
@@ -149,7 +153,7 @@ Route::prefix('admin')->group(function () {
             Route::get('admins', [AdminManagementController::class, 'index']);
             Route::post('admins', [AdminManagementController::class, 'store']);
             Route::post('admins/{admin}/deactivate', [AdminManagementController::class, 'deactivate']);
-            
+
             Route::get('savings-settings', [AdminSavingsSettingsController::class, 'index']);
             Route::put('savings-settings/{key}', [AdminSavingsSettingsController::class, 'update']);
 
@@ -160,13 +164,13 @@ Route::prefix('admin')->group(function () {
             Route::post('bill-providers/{provider}/plans', [AdminBillProvidersController::class, 'storePlan']);
             Route::put('bill-plans/{plan}', [AdminBillProvidersController::class, 'updatePlan']);
             Route::delete('bill-plans/{plan}', [AdminBillProvidersController::class, 'destroyPlan']);
+
             Route::get('card-settings', [AdminCardSettingsController::class, 'index']);
             Route::put('card-settings/{key}', [AdminCardSettingsController::class, 'update']);
 
             Route::get('referral-settings', [AdminReferralSettingsController::class, 'index']);
             Route::put('referral-settings/{key}', [AdminReferralSettingsController::class, 'update']);
         });
-
     });
 });
 
