@@ -4,16 +4,25 @@ namespace App\Http\Controllers\Admin;
 
 use App\Http\Controllers\Controller;
 use App\Models\CardRequest;
-use App\Services\ActivityLogger;
-use Illuminate\Http\Request;
-use Illuminate\Support\Facades\DB;
 use App\Models\Transaction;
 use App\Models\TransactionCategory;
+use App\Models\User;
+use App\Services\ActivityLogger;
 use App\Services\TransactionHashService;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
+use Illuminate\Validation\ValidationException;
 
 class AdminCardRequestsController extends Controller
 {
+    /**
+     * Only requests in these statuses can still be fulfilled or rejected.
+     * Anything already issued or rejected is final.
+     */
+    private const OPEN_STATUSES = ['pending', 'processing'];
+
+    public function __construct(private TransactionHashService $hashService) {}
 
     public function index(Request $request)
     {
@@ -32,6 +41,7 @@ class AdminCardRequestsController extends Controller
     public function show(CardRequest $cardRequest)
     {
         $cardRequest->load('user', 'transaction');
+
         return response()->json(['card_request' => $cardRequest]);
     }
 
@@ -40,91 +50,128 @@ class AdminCardRequestsController extends Controller
         $admin = $request->user();
 
         $data = $request->validate([
-            'masked_pan' => ['nullable', 'string'],
-            'sudo_card_id' => ['nullable', 'string'],
-            'admin_notes' => ['nullable', 'string'],
+            'masked_pan' => ['nullable', 'string', 'max:30'],
+            'sudo_card_id' => ['nullable', 'string', 'max:100'],
+            'admin_notes' => ['nullable', 'string', 'max:1000'],
         ]);
 
-        $cardRequest->forceFill([
-            'status' => 'issued',
-            'masked_pan' => $data['masked_pan'] ?? null,
-            'sudo_card_id' => $data['sudo_card_id'] ?? null,
-            'admin_notes' => $data['admin_notes'] ?? $cardRequest->admin_notes,
-            'fulfilled_by' => $admin->id,
-            'fulfilled_at' => now(),
-        ])->save();
+        $updated = DB::transaction(function () use ($cardRequest, $data, $admin) {
+            // Lock the row so two admins clicking at once can't both act on it.
+            $locked = CardRequest::whereKey($cardRequest->id)->lockForUpdate()->firstOrFail();
 
-        ActivityLogger::log(
-            userId: $cardRequest->user_id,
-            action: 'card_request_fulfilled',
-            description: "Admin {$admin->email} fulfilled card request #{$cardRequest->id}",
-            metadata: ['card_request_id' => $cardRequest->id],
-        );
+            $this->assertOpen($locked);
 
-        return response()->json(['message' => 'Card request marked as issued.', 'card_request' => $cardRequest->fresh()]);
-    }
-    
-    public function reject(Request $request, CardRequest $cardRequest)
-{
-    $admin = $request->user();
+            $locked->forceFill([
+                'status' => 'issued',
+                'masked_pan' => $data['masked_pan'] ?? null,
+                'sudo_card_id' => $data['sudo_card_id'] ?? null,
+                'admin_notes' => $data['admin_notes'] ?? $locked->admin_notes,
+                'fulfilled_by' => $admin->id,
+                'fulfilled_at' => now(),
+            ])->save();
 
-    $data = $request->validate([
-        'admin_notes' => ['required', 'string'],
-    ]);
-
-    $refunded = false;
-
-    if ($cardRequest->fee > 0 && $cardRequest->transaction_id) {
-        DB::transaction(function () use ($cardRequest) {
-            $user = \App\Models\User::where('id', $cardRequest->user_id)->lockForUpdate()->first();
-            $balanceBefore = $user->ngn_balance;
-            $balanceAfter = $balanceBefore + $cardRequest->fee;
-            $user->forceFill(['ngn_balance' => $balanceAfter])->save();
-
-            $category = \App\Models\TransactionCategory::where('slug', 'cards')->first();
-            $refundTxn = \App\Models\Transaction::create([
-                'reference' => 'REFUND-' . \Illuminate\Support\Str::upper(\Illuminate\Support\Str::random(12)),
-                'user_id' => $user->id,
-                'transaction_category_id' => $category?->id,
-                'type' => 'credit',
-                'channel' => 'app',
-                'currency' => 'NGN',
-                'amount' => $cardRequest->fee,
-                'fee' => 0,
-                'total_amount' => $cardRequest->fee,
-                'ngn_balance_before' => $balanceBefore,
-                'ngn_balance_after' => $balanceAfter,
-                'usd_balance_before' => $user->usd_balance,
-                'usd_balance_after' => $user->usd_balance,
-                'status' => 'successful',
-                'initiated_at' => now(),
-                'completed_at' => now(),
-                'provider' => 'internal_wallet_transfer',
-                'narration' => "Refund: rejected {$cardRequest->card_type} card request",
-            ]);
-
-            app(\App\Services\TransactionHashService::class)->chainAndSave($refundTxn);
+            return $locked;
         });
 
-        $refunded = true;
+        ActivityLogger::log(
+            userId: $updated->user_id,
+            action: 'card_request_fulfilled',
+            description: "Admin {$admin->email} fulfilled card request #{$updated->id}",
+            request: $request,
+            metadata: ['card_request_id' => $updated->id, 'admin_id' => $admin->id],
+            subject: $updated,
+        );
+
+        return response()->json([
+            'message' => 'Card request marked as issued.',
+            'card_request' => $updated->fresh(),
+        ]);
     }
 
-    $cardRequest->forceFill([
-        'status' => 'rejected',
-        'admin_notes' => $data['admin_notes'],
-        'fulfilled_by' => $admin->id,
-        'fulfilled_at' => now(),
-    ])->save();
+    public function reject(Request $request, CardRequest $cardRequest)
+    {
+        $admin = $request->user();
 
-    ActivityLogger::log(
-        userId: $cardRequest->user_id,
-        action: 'card_request_rejected',
-        description: "Admin {$admin->email} rejected card request #{$cardRequest->id}" . ($refunded ? ' (fee refunded)' : ''),
-        metadata: ['card_request_id' => $cardRequest->id],
-    );
+        $data = $request->validate([
+            'admin_notes' => ['required', 'string', 'max:1000'],
+        ]);
 
-    return response()->json(['message' => 'Card request rejected.', 'card_request' => $cardRequest->fresh()]);
-}
+        $refunded = false;
 
+        $updated = DB::transaction(function () use ($cardRequest, $data, $admin, &$refunded) {
+            // Lock first, then check status, so a second reject (double click,
+            // retry, or another admin) sees "rejected" and stops before any refund.
+            $locked = CardRequest::whereKey($cardRequest->id)->lockForUpdate()->firstOrFail();
 
+            $this->assertOpen($locked);
+
+            if ($locked->fee > 0 && $locked->transaction_id) {
+                $user = User::whereKey($locked->user_id)->lockForUpdate()->firstOrFail();
+
+                $balanceBefore = (string) $user->ngn_balance;
+                $balanceAfter = bcadd($balanceBefore, (string) $locked->fee, 2);
+
+                $user->forceFill(['ngn_balance' => $balanceAfter])->save();
+
+                $category = TransactionCategory::where('slug', 'cards')->first();
+
+                $refundTxn = Transaction::create([
+                    'reference' => 'REFUND-' . Str::upper(Str::random(12)),
+                    'user_id' => $user->id,
+                    'transaction_category_id' => $category?->id,
+                    'type' => 'credit',
+                    'channel' => 'app',
+                    'currency' => 'NGN',
+                    'amount' => $locked->fee,
+                    'fee' => 0,
+                    'total_amount' => $locked->fee,
+                    'ngn_balance_before' => $balanceBefore,
+                    'ngn_balance_after' => $balanceAfter,
+                    'usd_balance_before' => $user->usd_balance,
+                    'usd_balance_after' => $user->usd_balance,
+                    'status' => 'successful',
+                    'initiated_at' => now(),
+                    'completed_at' => now(),
+                    'provider' => 'internal_wallet_transfer',
+                    'narration' => "Refund: rejected {$locked->card_type} card request",
+                ]);
+
+                $this->hashService->chainAndSave($refundTxn);
+
+                $refunded = true;
+            }
+
+            $locked->forceFill([
+                'status' => 'rejected',
+                'admin_notes' => $data['admin_notes'],
+                'fulfilled_by' => $admin->id,
+                'fulfilled_at' => now(),
+            ])->save();
+
+            return $locked;
+        });
+
+        ActivityLogger::log(
+            userId: $updated->user_id,
+            action: 'card_request_rejected',
+            description: "Admin {$admin->email} rejected card request #{$updated->id}" . ($refunded ? ' (fee refunded)' : ''),
+            request: $request,
+            metadata: ['card_request_id' => $updated->id, 'admin_id' => $admin->id, 'refunded' => $refunded],
+            subject: $updated,
+        );
+
+        return response()->json([
+            'message' => 'Card request rejected.',
+            'card_request' => $updated->fresh(),
+        ]);
+    }
+
+    private function assertOpen(CardRequest $cardRequest): void
+    {
+        if (!in_array($cardRequest->status, self::OPEN_STATUSES, true)) {
+            throw ValidationException::withMessages([
+                'status' => ["This card request is already {$cardRequest->status} and cannot be changed."],
+            ]);
+        }
+    }
 }
