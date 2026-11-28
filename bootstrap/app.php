@@ -2,10 +2,12 @@
 
 use App\Http\Middleware\CheckBalanceIntegrity;
 use App\Http\Middleware\EnsureAccountIsActive;
+use App\Http\Middleware\EnsureAdminRole;
 use App\Http\Middleware\EnsureIdempotency;
 use App\Http\Middleware\EnsureIsAdmin;
 use App\Http\Middleware\EnsureIsSuperAdmin;
 use App\Http\Middleware\EnsureRequestFromApp;
+use App\Http\Middleware\LogAdminAction;
 use App\Http\Middleware\SecurityHeaders;
 use Illuminate\Foundation\Application;
 use Illuminate\Foundation\Configuration\Exceptions;
@@ -52,6 +54,8 @@ return Application::configure(basePath: dirname(__DIR__))
             'idempotent' => EnsureIdempotency::class,
             'is.admin' => EnsureIsAdmin::class,
             'is.super_admin' => EnsureIsSuperAdmin::class,
+            'admin.role' => EnsureAdminRole::class,
+            'admin.audit' => LogAdminAction::class,
         ]);
     })
     ->withExceptions(function (Exceptions $exceptions): void {

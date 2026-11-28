@@ -1,6 +1,7 @@
 <?php
 
 use App\Http\Controllers\AccountSecurityController;
+use App\Http\Controllers\Admin\AdminAuditLogController;
 use App\Http\Controllers\Admin\AdminAuthController;
 use App\Http\Controllers\Admin\AdminBillProvidersController;
 use App\Http\Controllers\Admin\AdminCardRequestsController;
@@ -128,29 +129,46 @@ Route::middleware('app.origin')->group(function () {
 
 
 // ADMIN
+//
+// Roles:
+//   super_admin  everything
+//   compliance   (MLCO) users, unlock/deactivate, security events, audit log
+//   support      users, suspend, card requests
+//
+// admin.audit records every change and every view of a customer record.
 Route::prefix('admin')->group(function () {
     // Two-step admin sign-in: password -> emailed code (AUTH-07).
     Route::post('login', [AdminAuthController::class, 'login'])->middleware('throttle:admin-login');
     Route::post('login/verify', [AdminAuthController::class, 'verifyLogin'])->middleware('throttle:admin-login');
 
-    Route::middleware(['auth:sanctum', 'is.admin', 'throttle:api-user'])->group(function () {
+    Route::middleware(['auth:sanctum', 'is.admin', 'admin.audit', 'throttle:api-user'])->group(function () {
         Route::post('logout', [AdminAuthController::class, 'logout']);
         Route::get('me', [AdminAuthController::class, 'me']);
 
+        // Users: every admin role can view and suspend.
         Route::get('users', [AdminUserController::class, 'index']);
         Route::get('users/{user}', [AdminUserController::class, 'show']);
         Route::get('users/{user}/activity-logs', [AdminUserController::class, 'activityLogs']);
         Route::post('users/{user}/suspend', [AdminUserController::class, 'suspend']);
-        Route::post('users/{user}/unlock', [AdminUserController::class, 'unlock']);
-        Route::post('users/{user}/deactivate', [AdminUserController::class, 'deactivate']);
 
-        Route::get('card-requests', [AdminCardRequestsController::class, 'index']);
-        Route::get('card-requests/{cardRequest}', [AdminCardRequestsController::class, 'show']);
-        Route::post('card-requests/{cardRequest}/fulfill', [AdminCardRequestsController::class, 'fulfill']);
-        Route::post('card-requests/{cardRequest}/reject', [AdminCardRequestsController::class, 'reject']);
+        // Lifting a suspension or closing an account needs compliance sign-off.
+        Route::middleware('admin.role:super_admin,compliance')->group(function () {
+            Route::post('users/{user}/unlock', [AdminUserController::class, 'unlock']);
+            Route::post('users/{user}/deactivate', [AdminUserController::class, 'deactivate']);
 
-        Route::get('security-events', [AdminSecurityEventsController::class, 'index']);
-        Route::post('security-events/{securityEvent}/reviewed', [AdminSecurityEventsController::class, 'markReviewed']);
+            Route::get('security-events', [AdminSecurityEventsController::class, 'index']);
+            Route::post('security-events/{securityEvent}/reviewed', [AdminSecurityEventsController::class, 'markReviewed']);
+
+            Route::get('audit-logs', [AdminAuditLogController::class, 'index']);
+        });
+
+        // Card operations.
+        Route::middleware('admin.role:super_admin,support')->group(function () {
+            Route::get('card-requests', [AdminCardRequestsController::class, 'index']);
+            Route::get('card-requests/{cardRequest}', [AdminCardRequestsController::class, 'show']);
+            Route::post('card-requests/{cardRequest}/fulfill', [AdminCardRequestsController::class, 'fulfill']);
+            Route::post('card-requests/{cardRequest}/reject', [AdminCardRequestsController::class, 'reject']);
+        });
 
         Route::middleware('is.super_admin')->group(function () {
             Route::get('admins', [AdminManagementController::class, 'index']);
