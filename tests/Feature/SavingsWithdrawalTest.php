@@ -9,6 +9,7 @@ use App\Models\VfdTransfer;
 use App\Services\SavingsFunding;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\Http;
+use Illuminate\Validation\ValidationException;
 use Tests\TestCase;
 
 class SavingsWithdrawalTest extends TestCase
@@ -60,7 +61,7 @@ class SavingsWithdrawalTest extends TestCase
         ])->fresh();
     }
 
-    private function fakeVfd(string $transferStatus, array $tsq = []): void
+    private function fakeVfd(string $transferStatus, array $tsq = [], string $corporateBalance = '1000000.00'): void
     {
         $sequence = Http::sequence();
         foreach ($tsq as $status) {
@@ -68,13 +69,13 @@ class SavingsWithdrawalTest extends TestCase
         }
 
         Http::fake([
-            'https://vfd.test/wallet/account/enquiry*' => function ($request) {
+            'https://vfd.test/wallet/account/enquiry*' => function ($request) use ($corporateBalance) {
                 parse_str((string) parse_url($request->url(), PHP_URL_QUERY), $q);
                 $isCustomer = ($q['accountNumber'] ?? '') === self::CUSTOMER;
 
                 return Http::response(['status' => '00', 'data' => [
                     'accountNo' => $q['accountNumber'] ?? '',
-                    'accountBalance' => $isCustomer ? '0.00' : '1000000.00',
+                    'accountBalance' => $isCustomer ? '0.00' : $corporateBalance,
                     'accountId' => $isCustomer ? '11' : '22',
                     'client' => $isCustomer ? 'ADA OBI' : 'SECUREVEST LIMITED',
                     'clientId' => $isCustomer ? '1' : '2',
@@ -120,6 +121,26 @@ class SavingsWithdrawalTest extends TestCase
         $this->assertSame(VfdTransfer::CREDIT_FROM_POOL, $transfer->direction);
         $this->assertSame(self::CORPORATE, $transfer->from_account);
         $this->assertSame('9900.00', (string) $transfer->amount);
+    }
+
+    public function test_a_low_corporate_balance_is_refused_before_the_plan_changes(): void
+    {
+        $this->fakeVfd('00', [], '500.00');
+        $user = $this->customer();
+        $plan = $this->flexi($user);
+
+        try {
+            app(SavingsFunding::class)->withdraw($user, $plan->id);
+            $this->fail('A payout the corporate account cannot cover should be refused.');
+        } catch (ValidationException $e) {
+            $this->assertSame('Withdrawals are briefly unavailable. Please try again shortly.', collect($e->errors())->flatten()->first());
+        }
+
+        $plan->refresh();
+        $this->assertSame('active', $plan->status);
+        $this->assertSame('10000.00', (string) $plan->saved_amount);
+        $this->assertSame(0, SavingsMovement::count());
+        $this->assertSame(0, VfdTransfer::count());
     }
 
     public function test_when_vfd_refuses_the_plan_is_restored_and_the_wallet_untouched(): void

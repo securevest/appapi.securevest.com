@@ -7,6 +7,7 @@ use App\Models\SavingsMovement;
 use App\Models\SavingsPlan;
 use App\Models\User;
 use App\Models\VfdTransfer;
+use App\Services\Vfd\VfdClient;
 use App\Services\Vfd\VfdMoveService;
 use App\Support\WalletLock;
 use Illuminate\Http\Request;
@@ -20,17 +21,18 @@ use Illuminate\Validation\ValidationException;
  * between the customer's VFD account and the SecureVest corporate account.
  *
  * IN  (wallet -> plan):   create Fixed/Flexi, top-up, contribution
- *   1. WalletLock  2. reserve: debit the wallet  3. VFD debitToPool
- *   4. successful: credit/create the plan | failed: return to wallet | pending: settle later
+ *   1. WalletLock  2. VFD balance pre-check (customer account)  3. reserve: debit the wallet
+ *   4. VFD debitToPool  5. successful: credit/create the plan | failed: return to wallet | pending: settle later
  *
  * OUT (plan -> wallet):   withdrawal, maturity
- *   1. WalletLock  2. reserve: reduce the plan  3. VFD creditFromPool
- *   4. successful: credit the wallet | failed: restore the plan | pending: settle later
+ *   1. WalletLock  2. VFD balance pre-check (corporate account)  3. reserve: reduce the plan
+ *   4. VFD creditFromPool  5. successful: credit the wallet | failed: restore the plan | pending: settle later
  *
+ * The pre-check means a shortfall is refused before anything is recorded.
  * Penalties and withholding tax never leave the corporate account.
  * Finishing steps lock the rows and run only from 'reserved', so a movement
  * is finished exactly once, whether by the request or by the settlement job.
- * With VFD_ENABLED=false, step 3 is skipped and step 4 runs straight away.
+ * With VFD_ENABLED=false, steps 2 and 4 are skipped and step 5 runs straight away.
  */
 class SavingsFunding
 {
@@ -42,6 +44,7 @@ class SavingsFunding
     public function __construct(
         private SavingsLedger $ledger,
         private VfdMoveService $moves,
+        private VfdClient $vfd,
         private SavingsSettingsService $settings,
     ) {}
 
@@ -51,7 +54,7 @@ class SavingsFunding
 
     /**
      * @param string $field  validation field name for error messages
-     * @throws ValidationException  insufficient balance, or the plan can't take money
+     * @throws ValidationException  insufficient balance, bank unreachable, or the plan can't take money
      * @throws \App\Exceptions\WalletBusyException
      */
     public function start(
@@ -75,6 +78,10 @@ class SavingsFunding
         }
 
         return WalletLock::run($user->id, function () use ($user, $operation, $amount, $payload, $planId, $narration, $request, $field) {
+            if (config('vfd.enabled')) {
+                $this->precheckCustomer($user, $this->amountToCheck($operation, $amount, $planId), $field);
+            }
+
             $movement = $this->reserve($user, $operation, $amount, $payload, $planId, $narration, $request, $field);
 
             if (!config('vfd.enabled')) {
@@ -102,23 +109,37 @@ class SavingsFunding
     // ═════════════════════════════════════════════════════════════════════
 
     /**
-     * @throws ValidationException  plan can't be withdrawn from, or bad amount
+     * @throws ValidationException  plan can't be withdrawn from, bad amount, or payouts unavailable
      * @throws \App\Exceptions\WalletBusyException
      */
     public function withdraw(User $user, int $planId, ?float $requestedAmount = null, ?Request $request = null): SavingsMovement
     {
-        return $this->startOut($user, $planId, 'withdrawal', fn (SavingsPlan $plan) => $this->withdrawalChange($plan, $requestedAmount), $request);
+        return $this->startOut(
+            $user,
+            $planId,
+            'withdrawal',
+            fn (SavingsPlan $plan) => $this->withdrawalChange($plan, $requestedAmount),
+            // The payout can't be more than this (tax and penalty only reduce it).
+            fn (SavingsPlan $plan) => $requestedAmount !== null ? round($requestedAmount, 2) : (float) $plan->saved_amount,
+            $request,
+        );
     }
 
     /**
      * Pays out a matured Fixed plan that does NOT auto-renew.
      *
-     * @throws ValidationException  not due, or auto-renewing
+     * @throws ValidationException  not due, auto-renewing, or payouts unavailable
      * @throws \App\Exceptions\WalletBusyException
      */
     public function mature(User $user, int $planId): SavingsMovement
     {
-        return $this->startOut($user, $planId, 'maturity', fn (SavingsPlan $plan) => $this->maturityChange($plan));
+        return $this->startOut(
+            $user,
+            $planId,
+            'maturity',
+            fn (SavingsPlan $plan) => $this->maturityChange($plan),
+            fn (SavingsPlan $plan) => $this->maturityPayout($plan)['total'],
+        );
     }
 
     /** Principal + interest after withholding tax for a matured Fixed plan. */
@@ -374,12 +395,92 @@ class SavingsFunding
     }
 
     // ═════════════════════════════════════════════════════════════════════
+    // VFD balance pre-checks (before anything is recorded)
+    // ═════════════════════════════════════════════════════════════════════
+
+    /** The customer's VFD account must hold the amount being saved. */
+    private function precheckCustomer(User $user, float $amount, string $field): void
+    {
+        if (empty($user->vfd_account_number)) {
+            throw ValidationException::withMessages([$field => ['Your account is not ready yet. Please complete identity verification first.']]);
+        }
+
+        $enquiry = $this->vfd->accountEnquiry((string) $user->vfd_account_number);
+
+        if (!($enquiry['success'] ?? false)) {
+            throw ValidationException::withMessages([$field => ["We couldn't reach the bank to confirm your balance. Please try again in a moment."]]);
+        }
+
+        if ((float) $enquiry['account_balance'] + 0.005 < $amount) {
+            Log::warning('Savings pre-check: customer VFD balance below the amount', [
+                'user_id' => $user->id,
+                'amount' => $amount,
+                'vfd_balance' => $enquiry['account_balance'],
+                'wallet_balance' => $user->ngn_balance,
+            ]);
+
+            throw ValidationException::withMessages([$field => ['Insufficient balance in your account.']]);
+        }
+    }
+
+    /** The corporate account must hold the payout. */
+    private function precheckCorporate(float $amount, int $userId): void
+    {
+        $corporate = (string) config('vfd.corporate_account');
+        $enquiry = $corporate !== '' ? $this->vfd->accountEnquiry($corporate) : ['success' => false];
+
+        if (!($enquiry['success'] ?? false)) {
+            throw ValidationException::withMessages(['plan' => ["We couldn't reach the bank. Please try again in a moment."]]);
+        }
+
+        if ((float) $enquiry['account_balance'] + 0.005 < $amount) {
+            Log::critical('Savings pre-check: CORPORATE ACCOUNT BALANCE TOO LOW for a payout', [
+                'user_id' => $userId,
+                'payout_up_to' => $amount,
+                'corporate_balance' => $enquiry['account_balance'],
+            ]);
+
+            throw ValidationException::withMessages(['plan' => ['Withdrawals are briefly unavailable. Please try again shortly.']]);
+        }
+    }
+
+    /** A Target contribution's final amount is capped, so check the capped figure. */
+    private function amountToCheck(string $operation, float $amount, ?int $planId): float
+    {
+        if ($operation !== 'contribution' || !$planId) {
+            return $amount;
+        }
+
+        $plan = SavingsPlan::find($planId);
+
+        if ($plan && $plan->type === 'target') {
+            return max(0, min($amount, round((float) $plan->target_amount - (float) $plan->saved_amount, 2)));
+        }
+
+        return $amount;
+    }
+
+    // ═════════════════════════════════════════════════════════════════════
     // Internals
     // ═════════════════════════════════════════════════════════════════════
 
-    private function startOut(User $user, int $planId, string $operation, callable $change, ?Request $request = null): SavingsMovement
+    /**
+     * @param callable(SavingsPlan):array $change  what the payout does to the plan
+     * @param callable(SavingsPlan):float $maxPayout  upper bound on the payout, for the pre-check
+     */
+    private function startOut(User $user, int $planId, string $operation, callable $change, callable $maxPayout, ?Request $request = null): SavingsMovement
     {
-        return WalletLock::run($user->id, function () use ($user, $planId, $operation, $change, $request) {
+        return WalletLock::run($user->id, function () use ($user, $planId, $operation, $change, $maxPayout, $request) {
+            if (config('vfd.enabled')) {
+                $plan = SavingsPlan::findOrFail($planId);
+
+                if ((int) $plan->user_id !== (int) $user->id) {
+                    abort(403);
+                }
+
+                $this->precheckCorporate((float) $maxPayout($plan), $user->id);
+            }
+
             $movement = $this->reserveOut($user, $planId, $operation, $change);
 
             if (!config('vfd.enabled')) {
@@ -402,7 +503,7 @@ class SavingsFunding
         });
     }
 
-    /** OUT step 2: reduce the plan and record the movement, under row locks. */
+    /** OUT: reduce the plan and record the movement, under row locks. */
     private function reserveOut(User $user, int $planId, string $operation, callable $change): SavingsMovement
     {
         return DB::transaction(function () use ($user, $planId, $operation, $change) {
@@ -558,7 +659,7 @@ class SavingsFunding
         ];
     }
 
-    /** IN step 2: debit the wallet and record the movement, under row locks. */
+    /** IN: debit the wallet and record the movement, under row locks. */
     private function reserve(User $user, string $operation, float $amount, array $payload, ?int $planId, string $narration, ?Request $request, string $field): SavingsMovement
     {
         return DB::transaction(function () use ($user, $operation, $amount, $payload, $planId, $narration, $request, $field) {

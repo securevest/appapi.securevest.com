@@ -45,8 +45,8 @@ class SavingsFundingTest extends TestCase
         ])->fresh();
     }
 
-    /** @param array<int, array> $tsq responses for status checks, in order */
-    private function fakeVfd(string $transferStatus, array $tsq = []): void
+    /** @param array<int, string> $tsq transactionStatus answers for status checks, in order */
+    private function fakeVfd(string $transferStatus, array $tsq = [], string $customerVfdBalance = '50000.00'): void
     {
         $sequence = Http::sequence();
         foreach ($tsq as $status) {
@@ -54,13 +54,13 @@ class SavingsFundingTest extends TestCase
         }
 
         Http::fake([
-            'https://vfd.test/wallet/account/enquiry*' => function ($request) {
+            'https://vfd.test/wallet/account/enquiry*' => function ($request) use ($customerVfdBalance) {
                 parse_str((string) parse_url($request->url(), PHP_URL_QUERY), $q);
                 $isCustomer = ($q['accountNumber'] ?? '') === self::CUSTOMER;
 
                 return Http::response(['status' => '00', 'data' => [
                     'accountNo' => $q['accountNumber'] ?? '',
-                    'accountBalance' => $isCustomer ? '50000.00' : '0.00',
+                    'accountBalance' => $isCustomer ? $customerVfdBalance : '0.00',
                     'accountId' => $isCustomer ? '11' : '22',
                     'client' => $isCustomer ? 'ADA OBI' : 'SECUREVEST LIMITED',
                     'clientId' => $isCustomer ? '1' : '2',
@@ -115,6 +115,26 @@ class SavingsFundingTest extends TestCase
         $this->assertSame(VfdTransfer::DEBIT_TO_POOL, $transfer->direction);
         $this->assertSame(self::CORPORATE, $transfer->to_account);
         $this->assertSame(1, SavingsPlan::count());
+    }
+
+    public function test_a_vfd_shortfall_is_refused_before_anything_is_recorded(): void
+    {
+        // Wallet says ₦50,000 but VFD only holds ₦5,000.
+        $this->fakeVfd('00', [], '5000.00');
+        $user = $this->customer();
+
+        try {
+            $this->createFixed($user);
+            $this->fail('A shortfall at VFD should be refused.');
+        } catch (ValidationException $e) {
+            $this->assertSame('Insufficient balance in your account.', collect($e->errors())->flatten()->first());
+        }
+
+        $this->assertSame('50000.00', (string) $user->fresh()->ngn_balance);
+        $this->assertSame(0, Transaction::where('user_id', $user->id)->count());
+        $this->assertSame(0, SavingsMovement::count());
+        $this->assertSame(0, VfdTransfer::count());
+        Http::assertNotSent(fn ($request) => str_contains($request->url(), '/transfer'));
     }
 
     public function test_when_vfd_refuses_the_money_goes_back_to_the_wallet(): void
