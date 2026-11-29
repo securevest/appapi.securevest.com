@@ -2,6 +2,7 @@
 
 namespace App\Models;
 
+use Illuminate\Database\Eloquent\Casts\Attribute;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\SoftDeletes;
 use Illuminate\Foundation\Auth\User as Authenticatable;
@@ -42,45 +43,41 @@ use Laravel\Sanctum\HasApiTokens;
  * @property string|null $referral_code
  * @property int|null $referred_by
  * @property string $status
+ * @property int|null $risk_score
+ * @property string|null $risk_level
+ * @property array|null $risk_factors
+ * @property \Illuminate\Support\Carbon|null $risk_assessed_at
+ * @property string|null $risk_override_level
+ * @property string|null $risk_override_reason
+ * @property int|null $risk_override_by
+ * @property \Illuminate\Support\Carbon|null $risk_override_at
+ * @property-read string|null $effective_risk_level
  * @property string|null $device_token
  * @property \Illuminate\Support\Carbon|null $last_login_at
  * @property string|null $remember_token
  * @property \Illuminate\Support\Carbon|null $created_at
  * @property \Illuminate\Support\Carbon|null $updated_at
  * @property \Illuminate\Support\Carbon|null $deleted_at
- * @property-read \Illuminate\Database\Eloquent\Collection<int, \App\Models\ActivityLog> $activityLogs
- * @property-read int|null $activity_logs_count
- * @property-read \Illuminate\Database\Eloquent\Collection<int, \App\Models\Beneficiary> $beneficiaries
- * @property-read int|null $beneficiaries_count
- * @property-read \Illuminate\Database\Eloquent\Collection<int, \App\Models\Device> $devices
- * @property-read int|null $devices_count
- * @property-read \Illuminate\Notifications\DatabaseNotificationCollection<int, \Illuminate\Notifications\DatabaseNotification> $notifications
- * @property-read int|null $notifications_count
- * @property-read \Illuminate\Database\Eloquent\Collection<int, User> $referredUsers
- * @property-read int|null $referred_users_count
- * @property-read User|null $referrer
- * @property-read \Illuminate\Database\Eloquent\Collection<int, \App\Models\SavingsPlan> $savingsPlans
- * @property-read int|null $savings_plans_count
- * @property-read \Illuminate\Database\Eloquent\Collection<int, \App\Models\AccountStatusLog> $statusLogs
- * @property-read int|null $status_logs_count
- * @property-read \Illuminate\Database\Eloquent\Collection<int, \Laravel\Sanctum\PersonalAccessToken> $tokens
- * @property-read int|null $tokens_count
- * @property-read \Illuminate\Database\Eloquent\Collection<int, \App\Models\Transaction> $transactions
- * @property-read int|null $transactions_count
- * @property-read \Illuminate\Database\Eloquent\Collection<int, \App\Models\VirtualAccount> $virtualAccounts
- * @property-read int|null $virtual_accounts_count
- * @method static \Database\Factories\UserFactory factory($count = null, $state = [])
- * @method static \Illuminate\Database\Eloquent\Builder<static>|User newModelQuery()
- * @method static \Illuminate\Database\Eloquent\Builder<static>|User newQuery()
- * @method static \Illuminate\Database\Eloquent\Builder<static>|User onlyTrashed()
- * @method static \Illuminate\Database\Eloquent\Builder<static>|User query()
- * @method static \Illuminate\Database\Eloquent\Builder<static>|User withTrashed(bool $withTrashed = true)
- * @method static \Illuminate\Database\Eloquent\Builder<static>|User withoutTrashed()
  * @mixin \Eloquent
  */
 class User extends Authenticatable
 {
     use HasApiTokens, HasFactory, Notifiable, SoftDeletes;
+
+    /**
+     * Risk fields: shown only in admin responses (call makeVisible), never
+     * to the customer, since revealing a risk rating would tip them off.
+     */
+    public const RISK_FIELDS = [
+        'risk_score',
+        'risk_level',
+        'risk_factors',
+        'risk_assessed_at',
+        'risk_override_level',
+        'risk_override_reason',
+        'risk_override_by',
+        'risk_override_at',
+    ];
 
     protected $fillable = [
         'first_name',
@@ -98,9 +95,9 @@ class User extends Authenticatable
     /**
      * Never sent to the app in any JSON response.
      *
-     * Secrets (password, PIN, NIN, BVN, OTP) plus internal bookkeeping fields
+     * Secrets (password, PIN, NIN, BVN, OTP), internal bookkeeping fields
      * the app has no use for (OTP state, push token, soft-delete marker,
-     * referrer's internal user ID). Fixes finding API-06.
+     * referrer's internal user ID), and AML risk fields. Fixes finding API-06.
      */
     protected $hidden = [
         // Secrets
@@ -118,6 +115,16 @@ class User extends Authenticatable
         'device_token',
         'referred_by',
         'deleted_at',
+
+        // AML (admin only)
+        'risk_score',
+        'risk_level',
+        'risk_factors',
+        'risk_assessed_at',
+        'risk_override_level',
+        'risk_override_reason',
+        'risk_override_by',
+        'risk_override_at',
     ];
 
     protected function casts(): array
@@ -137,7 +144,21 @@ class User extends Authenticatable
             'bvn' => 'encrypted',
             'ngn_balance' => 'decimal:2',
             'usd_balance' => 'decimal:2',
+            'risk_factors' => 'array',
+            'risk_assessed_at' => 'datetime',
+            'risk_override_at' => 'datetime',
         ];
+    }
+
+    /**
+     * The rating that applies: the MLCO's override if set, otherwise the
+     * calculated rating. Not appended by default; admin responses append it.
+     */
+    protected function effectiveRiskLevel(): Attribute
+    {
+        return Attribute::make(
+            get: fn () => $this->risk_override_level ?? $this->risk_level,
+        );
     }
 
     public function referredUsers()
@@ -183,6 +204,11 @@ class User extends Authenticatable
     public function savingsPlans()
     {
         return $this->hasMany(SavingsPlan::class);
+    }
+
+    public function amlAlerts()
+    {
+        return $this->hasMany(AmlAlert::class);
     }
 
     public static function generateReferralCode(string $username): string

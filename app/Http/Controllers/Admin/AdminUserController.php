@@ -4,6 +4,7 @@ namespace App\Http\Controllers\Admin;
 
 use App\Http\Controllers\Controller;
 use App\Models\AccountStatusLog;
+use App\Models\AmlAlert;
 use App\Models\Transaction;
 use App\Models\User;
 use App\Services\AccountLockService;
@@ -27,6 +28,11 @@ class AdminUserController extends Controller
             $query->where('tier', $request->input('tier'));
         }
 
+        // Filters on the rating that applies (override first, then calculated).
+        if ($request->filled('risk_level') && in_array($request->input('risk_level'), ['low', 'medium', 'high'], true)) {
+            $query->whereRaw('COALESCE(risk_override_level, risk_level) = ?', [$request->input('risk_level')]);
+        }
+
         if ($request->filled('search')) {
             $search = $request->input('search');
             $query->where(function ($q) use ($search) {
@@ -39,6 +45,8 @@ class AdminUserController extends Controller
 
         $users = $query->orderByDesc('created_at')->paginate(25);
 
+        $users->getCollection()->each(fn (User $user) => $this->withRisk($user));
+
         return response()->json($users);
     }
 
@@ -47,13 +55,17 @@ class AdminUserController extends Controller
         $user->load(['virtualAccounts', 'devices']);
 
         return response()->json([
-            'user' => $user,
+            'user' => $this->withRisk($user),
             'recent_transactions' => Transaction::where('user_id', $user->id)
                 ->orderByDesc('id')
                 ->limit(20)
                 ->get(),
             'status_history' => AccountStatusLog::where('user_id', $user->id)
                 ->orderByDesc('id')
+                ->get(),
+            'aml_alerts' => AmlAlert::where('user_id', $user->id)
+                ->orderByDesc('id')
+                ->limit(20)
                 ->get(),
         ]);
     }
@@ -97,6 +109,14 @@ class AdminUserController extends Controller
         $log = $this->manualStatusChange($user, 'deactivated', $data['reason'], $request);
 
         return response()->json(['message' => 'User deactivated.', 'log' => $log]);
+    }
+
+    /**
+     * Risk fields are hidden from the mobile app; admins see them.
+     */
+    private function withRisk(User $user): User
+    {
+        return $user->makeVisible(User::RISK_FIELDS)->append('effective_risk_level');
     }
 
     private function manualStatusChange(User $user, string $status, string $reason, Request $request): AccountStatusLog

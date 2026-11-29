@@ -18,3 +18,4 @@ Schedule::command('bills:resolve-pending')->everyFiveMinutes();
 Schedule::command('transactions:verify-chains')->daily();
 
 Schedule::command('aml:monitor')->everyFifteenMinutes()->withoutOverlapping();
+Schedule::command('aml:score-customers')->hourly()->withoutOverlapping();

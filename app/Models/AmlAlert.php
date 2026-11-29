@@ -6,7 +6,15 @@ use Illuminate\Database\Eloquent\Model;
 
 class AmlAlert extends Model
 {
-    public const RULES = ['structuring', 'pass_through', 'large_transaction', 'velocity', 'frequency'];
+    public const RULES = [
+        'structuring',
+        'pass_through',
+        'large_transaction',
+        'velocity',
+        'frequency',
+        'risk_rating_high', // raised by risk scoring, not by a transaction rule
+    ];
+
     public const STATUSES = ['open', 'under_review', 'escalated', 'dismissed'];
 
     protected $fillable = [

@@ -1,7 +1,7 @@
 <?php
 
 /*
- * Transaction monitoring thresholds (AML/CFT).
+ * AML/CFT settings: transaction monitoring thresholds and customer risk scoring.
  * All amounts are in Naira. Override any value in .env without a code change.
  */
 
@@ -30,6 +30,13 @@ return [
 
     'frequency' => [
         'max_per_hour' => (int) env('AML_FREQUENCY_MAX_PER_HOUR', 20),
+    ],
+
+    'risk' => [
+        'medium_from' => (int) env('AML_RISK_MEDIUM_FROM', 30),
+        'high_from' => (int) env('AML_RISK_HIGH_FROM', 60),
+        'high_volume' => (float) env('AML_RISK_HIGH_VOLUME', 5000000),
+        'very_high_volume' => (float) env('AML_RISK_VERY_HIGH_VOLUME', 20000000),
     ],
 
     // Who is emailed when new alerts are raised, in addition to every
