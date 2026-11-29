@@ -22,3 +22,5 @@ Schedule::command('aml:score-customers')->hourly()->withoutOverlapping();
 
 Schedule::command('vfd:settle-pending')->everyFiveMinutes()->withoutOverlapping();
 Schedule::command('vfd:process-inward-credits')->everyFiveMinutes()->withoutOverlapping();
+
+Schedule::command('transfers:sweep-fees')->everyFiveMinutes()->withoutOverlapping();
