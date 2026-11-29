@@ -27,6 +27,7 @@ use App\Http\Controllers\ReferralController;
 use App\Http\Controllers\SavingsController;
 use App\Http\Controllers\TransactionController;
 use App\Http\Controllers\TransferController;
+use App\Http\Controllers\Webhooks\VfdWebhookController;
 use App\Http\Middleware\EnsureScreeningCleared;
 use Illuminate\Support\Facades\Route;
 
@@ -35,6 +36,10 @@ use Illuminate\Support\Facades\Route;
  *   login, admin-login, otp-verify, register, otp-send   (unauthenticated)
  *   pin, transactions, lookups, kyc, api-user            (per authenticated user)
  */
+
+// VFD inward-credit notifications (server to server, not the app).
+// Checked by X-Signature, and the IP allowlist when one is set.
+Route::post('webhooks/vfd/inward-credit', [VfdWebhookController::class, 'inwardCredit'])->middleware('throttle:120,1');
 
 // Every route in this group — authenticated or not — must come from the
 // real mobile app.

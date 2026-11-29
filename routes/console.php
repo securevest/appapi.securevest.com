@@ -21,3 +21,4 @@ Schedule::command('aml:monitor')->everyFifteenMinutes()->withoutOverlapping();
 Schedule::command('aml:score-customers')->hourly()->withoutOverlapping();
 
 Schedule::command('vfd:settle-pending')->everyFiveMinutes()->withoutOverlapping();
+Schedule::command('vfd:process-inward-credits')->everyFiveMinutes()->withoutOverlapping();
