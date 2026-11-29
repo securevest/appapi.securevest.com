@@ -2,20 +2,32 @@
 
 namespace App\Console\Commands;
 
+use App\Exceptions\WalletBusyException;
+use App\Models\SavingsMovement;
 use App\Models\SavingsPlan;
 use App\Models\User;
 use App\Services\ActivityLogger;
-use App\Services\SavingsLedger;
+use App\Services\SavingsFunding;
 use Illuminate\Console\Command;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
+use Illuminate\Validation\ValidationException;
 
+/**
+ * Debits due recurring contributions for Target and Flexi (AutoSave) plans
+ * through SavingsFunding: WalletLock, wallet reserved, VFD moves the money to
+ * the corporate account, then the plan is credited.
+ *
+ * The next contribution date moves forward once a contribution has been
+ * attempted (completed, processing, or reversed by the bank), or when the
+ * wallet is short. A busy wallet is skipped and picked up on a later run.
+ */
 class ProcessSavingsContributions extends Command
 {
     protected $signature = 'savings:process-contributions';
     protected $description = 'Debit due recurring contributions for Target and Flexi (AutoSave) plans.';
 
-    public function handle(SavingsLedger $ledger): int
+    public function handle(SavingsFunding $funding): int
     {
         $currentHour = now()->hour;
 
@@ -50,7 +62,7 @@ class ProcessSavingsContributions extends Command
 
         foreach ($planIds as $planId) {
             try {
-                $this->processSinglePlan($planId, $ledger);
+                $this->processSinglePlan($planId, $funding);
             } catch (\Throwable $e) {
                 report($e);
                 $this->error("Plan {$planId} failed: {$e->getMessage()}");
@@ -60,38 +72,34 @@ class ProcessSavingsContributions extends Command
         return self::SUCCESS;
     }
 
-    private function processSinglePlan(int $planId, SavingsLedger $ledger): void
+    private function processSinglePlan(int $planId, SavingsFunding $funding): void
     {
-        DB::transaction(function () use ($planId, $ledger) {
-            // Lock order: user, then plan (same as the app).
-            $userId = SavingsPlan::whereKey($planId)->value('user_id');
-            $user = User::whereKey($userId)->lockForUpdate()->first();
-            $plan = SavingsPlan::whereKey($planId)->lockForUpdate()->first();
+        $plan = SavingsPlan::find($planId);
+        $user = $plan ? User::find($plan->user_id) : null;
 
-            // Re-check after locking: the customer may have withdrawn, completed
-            // or paused the plan since it was selected, or it already ran.
-            if (!$user || !$plan
-                || $plan->status !== 'active'
-                || !$plan->auto_debit
-                || $plan->next_contribution_date?->gt(today())) {
-                return;
-            }
+        if (!$plan || !$user) {
+            return;
+        }
 
-            $amount = (float) $plan->contribution_amount;
+        $amount = round((float) $plan->contribution_amount, 2);
 
-            // Target plans cap the final contribution at what is left to reach
-            // the goal. Flexi has no cap.
-            if ($plan->type === 'target') {
-                $amount = min($amount, round((float) $plan->target_amount - (float) $plan->saved_amount, 2));
-            }
+        if ($amount <= 0) {
+            return;
+        }
 
-            $amount = round($amount, 2);
+        $label = ($plan->type === 'target' ? 'Target' : 'Flexi AutoSave') . " contribution: {$plan->title}";
 
-            if ($amount <= 0) {
-                return;
-            }
+        try {
+            // SavingsFunding re-checks the plan under lock (still active, still
+            // due, Target cap) and the wallet balance.
+            $movement = $funding->start($user, 'contribution', $amount, [], $plan->id, $label);
+        } catch (WalletBusyException $e) {
+            Log::info("Contribution for plan {$plan->id} skipped: wallet busy. Will retry on a later run.");
+            return;
+        } catch (ValidationException $e) {
+            $message = collect($e->errors())->flatten()->first() ?? '';
 
-            if ((float) $user->ngn_balance < $amount) {
+            if (str_contains($message, 'Insufficient')) {
                 Log::info("Skipped contribution for plan {$plan->id} ({$plan->type}): insufficient balance.");
 
                 ActivityLogger::log(
@@ -101,50 +109,42 @@ class ProcessSavingsContributions extends Command
                     metadata: ['plan_id' => $plan->id, 'type' => $plan->type],
                 );
 
-                $this->advanceNextContributionDate($plan);
+                $this->advanceNextContributionDate($plan->id);
+            }
+
+            // Not due, no longer active, or nothing left to save: nothing to do.
+            return;
+        }
+
+        $this->advanceNextContributionDate($plan->id);
+
+        if ($movement->status === SavingsMovement::REVERSED) {
+            ActivityLogger::log(
+                userId: $user->id,
+                action: 'savings_contribution_failed',
+                description: "The bank didn't move the '{$plan->title}' contribution of ₦{$amount}; the amount was returned to the wallet",
+                metadata: ['plan_id' => $plan->id, 'movement_id' => $movement->id],
+            );
+        }
+    }
+
+    private function advanceNextContributionDate(int $planId): void
+    {
+        DB::transaction(function () use ($planId) {
+            $plan = SavingsPlan::whereKey($planId)->lockForUpdate()->first();
+
+            if (!$plan) {
                 return;
             }
 
-            $balanceBefore = (float) $user->ngn_balance;
-            $balanceAfter = round($balanceBefore - $amount, 2);
-            $user->forceFill(['ngn_balance' => $balanceAfter])->save();
+            $next = match ($plan->frequency) {
+                'daily' => now()->addDay(),
+                'weekly' => now()->addWeek(),
+                'monthly' => now()->addMonth(),
+                default => now()->addDay(),
+            };
 
-            $newSavedAmount = round((float) $plan->saved_amount + $amount, 2);
-            $plan->forceFill(['saved_amount' => $newSavedAmount])->save();
-
-            $ledger->record(
-                $user, 'debit', $amount, $balanceBefore, $balanceAfter,
-                ($plan->type === 'target' ? 'Target' : 'Flexi AutoSave') . " contribution: {$plan->title}",
-            );
-
-            $this->advanceNextContributionDate($plan);
-
-            if ($plan->type === 'target' && $newSavedAmount >= (float) $plan->target_amount) {
-                $plan->forceFill([
-                    'status' => 'completed',
-                    'completed_at' => now(),
-                    'auto_debit' => false,
-                ])->save();
-            }
-
-            ActivityLogger::log(
-                userId: $user->id,
-                action: 'savings_contribution_processed',
-                description: "₦{$amount} contributed to '{$plan->title}' ({$plan->type})",
-                metadata: ['plan_id' => $plan->id, 'amount' => $amount, 'new_saved_amount' => $newSavedAmount],
-            );
+            $plan->forceFill(['next_contribution_date' => $next->toDateString()])->save();
         });
-    }
-
-    private function advanceNextContributionDate(SavingsPlan $plan): void
-    {
-        $next = match ($plan->frequency) {
-            'daily' => now()->addDay(),
-            'weekly' => now()->addWeek(),
-            'monthly' => now()->addMonth(),
-            default => now()->addDay(),
-        };
-
-        $plan->forceFill(['next_contribution_date' => $next->toDateString()])->save();
     }
 }
