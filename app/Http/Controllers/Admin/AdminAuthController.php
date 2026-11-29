@@ -8,6 +8,7 @@ use App\Mail\AdminSecurityMail;
 use App\Models\Admin;
 use App\Services\AdminAuditLogger;
 use App\Services\AdminMfa;
+use App\Services\SecurityEvents;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Crypt;
 use Illuminate\Support\Facades\Hash;
@@ -28,9 +29,12 @@ use Illuminate\Validation\ValidationException;
  *   2. POST admin/login/verify   {mfa_token, code}      -> { setup_required, setup_token, secret, otpauth_uri }
  *   3. POST admin/login/totp-setup {setup_token, code}  -> { token, backup_codes }
  *
+ * Passwords: 5 wrong in a row blocks sign-in for 15 minutes, for the email
+ * typed and for the account. Unknown emails get the same block and message.
  * Codes: 5 wrong tries ends the attempt. Tokens expire after 8 hours.
  * An admin with must_change_password cannot sign in until they reset it.
- * Every step is written to admin_audit_logs.
+ * Every step is written to admin_audit_logs; lockouts and backup-code use
+ * also raise security events for compliance.
  */
 class AdminAuthController extends Controller
 {
@@ -38,6 +42,8 @@ class AdminAuthController extends Controller
     private const SETUP_TTL_SECONDS = 900;       // 15 minutes
     private const MAX_ATTEMPTS = 5;
     private const TOKEN_LIFETIME_HOURS = 8;
+    private const PASSWORD_MAX_FAILURES = 5;
+    private const PASSWORD_LOCK_MINUTES = 15;
 
     public function __construct(private AdminMfa $mfa) {}
 
@@ -50,6 +56,13 @@ class AdminAuthController extends Controller
         $email = strtolower(trim($data['email']));
 
         $admin = Admin::where('email', $email)->first();
+        $keys = $this->passwordKeys($email, $admin);
+
+        if ($secondsLeft = $this->lockedFor($keys)) {
+            AdminAuditLogger::log(request: $request, action: 'admin_login_refused_locked', admin: $admin, email: $email, statusCode: 422);
+
+            throw ValidationException::withMessages(['email' => [$this->lockedMessage($secondsLeft)]]);
+        }
 
         if (!$admin || !Hash::check($data['password'], $admin->password)) {
             Log::warning('admin_login_failed', ['email' => $email, 'ip' => $request->ip()]);
@@ -63,8 +76,30 @@ class AdminAuthController extends Controller
                 metadata: ['reason' => $admin ? 'wrong_password' : 'unknown_email'],
             );
 
+            if ($this->countFailure($keys)) {
+                AdminAuditLogger::log(request: $request, action: 'admin_login_password_locked', admin: $admin, email: $email, statusCode: 422);
+
+                if ($admin) {
+                    SecurityEvents::recordAdmin(
+                        $admin,
+                        'admin_login_locked',
+                        self::PASSWORD_MAX_FAILURES . ' incorrect passwords in a row. Admin sign-in blocked for ' . self::PASSWORD_LOCK_MINUTES . ' minutes.',
+                        $request,
+                    );
+
+                    $this->mail($admin, 'SecureVest admin sign-in blocked', [
+                        'Someone entered the wrong password for your SecureVest admin account ' . self::PASSWORD_MAX_FAILURES . ' times, so sign-in is blocked for ' . self::PASSWORD_LOCK_MINUTES . ' minutes.',
+                        'If this was not you, tell a super admin immediately. Your account is still protected by your authenticator app.',
+                    ]);
+                }
+
+                throw ValidationException::withMessages(['email' => [$this->lockedMessage(self::PASSWORD_LOCK_MINUTES * 60)]]);
+            }
+
             throw ValidationException::withMessages(['email' => ['Incorrect email or password.']]);
         }
+
+        $this->clearFailures($keys);
 
         if (!$admin->is_active) {
             AdminAuditLogger::log(request: $request, action: 'admin_login_blocked_inactive', admin: $admin, statusCode: 422);
@@ -192,6 +227,14 @@ class AdminAuthController extends Controller
             $remaining = $this->mfa->backupCodesRemaining($admin);
 
             AdminAuditLogger::log(request: $request, action: 'admin_login_backup_code_used', admin: $admin, metadata: ['remaining' => $remaining]);
+
+            SecurityEvents::recordAdmin(
+                $admin,
+                'admin_backup_code_used',
+                "A backup code was used to sign in. {$remaining} left.",
+                $request,
+                oncePerWindow: false,
+            );
 
             $this->mail($admin, 'A SecureVest admin backup code was used', [
                 'A backup code was just used to sign in to your SecureVest admin account. You have ' . $remaining . ' left.',
@@ -340,6 +383,17 @@ class AdminAuthController extends Controller
             cache()->forget($key);
             AdminAuditLogger::log(request: $request, action: "{$action}_locked", admin: $admin, statusCode: 422, metadata: ['attempts' => $challenge['attempts']]);
 
+            if ($admin) {
+                SecurityEvents::recordAdmin(
+                    $admin,
+                    'admin_mfa_locked',
+                    self::MAX_ATTEMPTS . ' incorrect sign-in codes in a row'
+                        . ($action === 'admin_mfa_setup_code' ? ' during authenticator setup' : '')
+                        . '. The sign-in attempt was ended after the correct password.',
+                    $request,
+                );
+            }
+
             throw ValidationException::withMessages(['code' => [$lockedMessage]]);
         }
 
@@ -349,6 +403,73 @@ class AdminAuthController extends Controller
         $left = self::MAX_ATTEMPTS - $challenge['attempts'];
 
         throw ValidationException::withMessages(['code' => ["{$wrongMessage} {$left} attempt" . ($left === 1 ? '' : 's') . ' left.']]);
+    }
+
+    /** @return array<int, array{0: string, 1: string}> [counter key, lock key] pairs */
+    private function passwordKeys(string $email, ?Admin $admin): array
+    {
+        $id = hash('sha256', $email);
+        $keys = [["admin_login_failures:email:{$id}", "admin_login_locked:email:{$id}"]];
+
+        if ($admin) {
+            $keys[] = ["admin_login_failures:admin:{$admin->id}", "admin_login_locked:admin:{$admin->id}"];
+        }
+
+        return $keys;
+    }
+
+    /** Seconds until sign-in is allowed again; 0 if not blocked. */
+    private function lockedFor(array $keys): int
+    {
+        $now = now()->getTimestamp();
+        $left = 0;
+
+        foreach ($keys as [, $lock]) {
+            $left = max($left, (int) cache()->get($lock, 0) - $now);
+        }
+
+        return max(0, $left);
+    }
+
+    /** Counts a wrong password. Returns true when this one triggered the block. */
+    private function countFailure(array $keys): bool
+    {
+        $ttl = now()->addMinutes(self::PASSWORD_LOCK_MINUTES);
+        $blocked = false;
+
+        foreach ($keys as [$counter]) {
+            $count = (int) cache()->get($counter, 0) + 1;
+            cache()->put($counter, $count, $ttl);
+
+            if ($count >= self::PASSWORD_MAX_FAILURES) {
+                $blocked = true;
+            }
+        }
+
+        if ($blocked) {
+            $until = $ttl->getTimestamp();
+
+            foreach ($keys as [$counter, $lock]) {
+                cache()->put($lock, $until, $ttl);
+                cache()->forget($counter);
+            }
+        }
+
+        return $blocked;
+    }
+
+    private function clearFailures(array $keys): void
+    {
+        foreach ($keys as [$counter]) {
+            cache()->forget($counter);
+        }
+    }
+
+    private function lockedMessage(int $seconds): string
+    {
+        $minutes = max(1, (int) ceil($seconds / 60));
+
+        return "Too many incorrect attempts. Please try again in {$minutes} minute" . ($minutes === 1 ? '' : 's') . '.';
     }
 
     private function mail(Admin $admin, string $subject, array $lines, ?string $code = null): void

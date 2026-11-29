@@ -10,7 +10,7 @@ use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\ValidationException;
 
 /**
- *   GET  admin/security-events?reviewed=&type=&user_id=&from=&to=
+ *   GET  admin/security-events?reviewed=&who=customers|admins&type=&user_id=&from=&to=
  *   POST admin/security-events/{securityEvent}/reviewed   {notes}
  * Compliance and super admin only.
  */
@@ -19,6 +19,7 @@ class AdminSecurityEventsController extends Controller
     public function index(Request $request)
     {
         $data = $request->validate([
+            'who' => ['nullable', 'in:customers,admins'],
             'type' => ['nullable', 'string', 'max:100'],
             'user_id' => ['nullable', 'integer'],
             'from' => ['nullable', 'date'],
@@ -27,12 +28,19 @@ class AdminSecurityEventsController extends Controller
 
         $query = SecurityEvent::with([
             'user:id,username,email,first_name,last_name',
+            'admin:id,name,email,role',
             'device:id,device_model,platform',
             'reviewedBy:id,name,email',
         ])->orderByDesc('id');
 
         if ($request->filled('reviewed')) {
             $query->where('reviewed', $request->boolean('reviewed'));
+        }
+
+        if (($data['who'] ?? null) === 'customers') {
+            $query->whereNotNull('user_id');
+        } elseif (($data['who'] ?? null) === 'admins') {
+            $query->whereNotNull('admin_id');
         }
 
         if (!empty($data['type'])) {
@@ -55,6 +63,7 @@ class AdminSecurityEventsController extends Controller
             'security_events' => $query->paginate(25),
             'summary' => [
                 'unreviewed' => SecurityEvent::where('reviewed', false)->count(),
+                'unreviewed_admin' => SecurityEvent::where('reviewed', false)->whereNotNull('admin_id')->count(),
                 'last_7_days' => SecurityEvent::where('created_at', '>=', now()->subDays(7))->count(),
                 'unreviewed_by_type' => SecurityEvent::where('reviewed', false)
                     ->selectRaw('type, COUNT(*) as total')
@@ -78,6 +87,11 @@ class AdminSecurityEventsController extends Controller
 
             if ($locked->reviewed) {
                 throw ValidationException::withMessages(['notes' => ['This event has already been reviewed.']]);
+            }
+
+            // Nobody reviews an event about their own admin account.
+            if ($locked->admin_id !== null && (int) $locked->admin_id === (int) $admin->id) {
+                throw ValidationException::withMessages(['notes' => ['Another admin must review events about your own account.']]);
             }
 
             $locked->forceFill([
