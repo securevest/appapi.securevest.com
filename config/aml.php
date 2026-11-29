@@ -39,7 +39,7 @@ return [
         'very_high_volume' => (float) env('AML_RISK_VERY_HIGH_VOLUME', 20000000),
     ],
 
-    // Who is emailed when new alerts are raised, in addition to every
+    // Who is emailed whsen new alerts are raised, in addition to every
     // active admin with the "compliance" role.
     'alert_email' => env('AML_ALERT_EMAIL', env('ADMIN_ALERT_EMAIL')),
 
