@@ -8,7 +8,7 @@ class SecurityEvent extends Model
 {
     protected $fillable = [
         'user_id', 'device_id', 'type', 'ip_address', 'description',
-        'reviewed', 'reviewed_by', 'reviewed_at',
+        'reviewed', 'reviewed_by', 'reviewed_at', 'review_notes',
     ];
 
     protected function casts(): array
