@@ -14,6 +14,7 @@ use App\Models\User;
 use App\Services\ActivityLogger;
 use App\Services\TierLimitService;
 use App\Services\TransferService;
+use App\Services\TransferSettings;
 use App\Services\TransferSimulatorService;
 use App\Services\Vfd\VfdBankService;
 use App\Services\Vfd\VfdClient;
@@ -23,9 +24,10 @@ use Illuminate\Validation\ValidationException;
 
 /**
  * Transfers through VFD (see TransferService):
- *   - bank transfers: amount + VFD charge + stamp duty (from ₦10,000) + SecureVest fee
+ *   - bank transfers: amount + VFD charge + stamp duty (from the threshold) + SecureVest fee
  *   - transfers between SecureVest customers: free
- * Daily limits apply to the amount plus charges. Responses:
+ * Charges are set by finance on the dashboard. Daily limits apply to the
+ * amount plus charges. Responses:
  *   successful -> 200   processing -> 202   failed (money returned) -> 422
  */
 class TransferController extends Controller
@@ -36,6 +38,7 @@ class TransferController extends Controller
     public function __construct(
         private TierLimitService $tierLimits,
         private TransferService $transfers,
+        private TransferSettings $transferSettings,
         private VfdBankService $banks,
         private VfdClient $vfd,
     ) {}
@@ -191,6 +194,7 @@ class TransferController extends Controller
     public function limits(Request $request)
     {
         $user = $request->user();
+        $charges = $this->transferSettings->all();
 
         return response()->json([
             'tier' => $user->tier,
@@ -200,10 +204,10 @@ class TransferController extends Controller
             'max_balance' => $this->tierLimits->maxBalanceFor($user),
             'limit_includes_charges' => true,
             'bank_transfer_charges' => [
-                'vfd_charge' => (float) config('transfers.vfd_charge'),
-                'stamp_duty' => (float) config('transfers.stamp_duty'),
-                'stamp_duty_from' => (float) config('transfers.stamp_duty_threshold'),
-                'securevest_fee' => (float) config('transfers.securevest_fee'),
+                'vfd_charge' => $charges['vfd_charge'],
+                'stamp_duty' => $charges['stamp_duty'],
+                'stamp_duty_from' => $charges['stamp_duty_threshold'],
+                'securevest_fee' => $charges['securevest_fee'],
             ],
             'in_app_transfer_fee' => (float) config('transfers.in_app_fee', 0),
         ]);

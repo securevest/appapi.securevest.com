@@ -14,6 +14,7 @@ use App\Http\Controllers\Admin\AdminReferralSettingsController;
 use App\Http\Controllers\Admin\AdminSavingsSettingsController;
 use App\Http\Controllers\Admin\AdminScreeningController;
 use App\Http\Controllers\Admin\AdminSecurityEventsController;
+use App\Http\Controllers\Admin\AdminTransferSettingsController;
 use App\Http\Controllers\Admin\AdminUserController;
 use App\Http\Controllers\Auth\AuthController;
 use App\Http\Controllers\Auth\OtpController;
@@ -145,7 +146,7 @@ Route::middleware('app.origin')->group(function () {
 //
 // Roles:
 //   super_admin  admin accounts and access; everything else
-//   finance      (CFO) savings, rates, fees, referral amount, bill prices, reconciliation
+//   finance      (CFO) savings, rates, fees, transfer charges, referral amount, bill prices, reconciliation
 //   compliance   (MLCO) sanctions screening, unlock/deactivate, risk overrides,
 //                AML alerts, security events, audit log and exports
 //   support      customer look-up, suspend, card requests
@@ -213,6 +214,9 @@ Route::prefix('admin')->group(function () {
         Route::middleware('admin.role:super_admin,finance')->group(function () {
             Route::get('savings-settings', [AdminSavingsSettingsController::class, 'index']);
             Route::put('savings-settings/{key}', [AdminSavingsSettingsController::class, 'update']);
+
+            Route::get('transfer-settings', [AdminTransferSettingsController::class, 'index']);
+            Route::put('transfer-settings/{key}', [AdminTransferSettingsController::class, 'update']);
 
             Route::get('card-settings', [AdminCardSettingsController::class, 'index']);
             Route::put('card-settings/{key}', [AdminCardSettingsController::class, 'update']);

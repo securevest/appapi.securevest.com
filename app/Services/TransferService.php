@@ -30,6 +30,7 @@ use Illuminate\Validation\ValidationException;
  *      in-app transfers credit the recipient. Failed: everything back to the
  *      wallet. Pending: finished by the settlement job (SettleTransferOrder).
  *
+ * Charges come from TransferSettings (set by finance on the dashboard).
  * The sender's debit is recorded as 'successful' when reserved and reversed
  * with a credit if the bank refuses, so the ledger always matches the wallet.
  * With VFD_ENABLED=false, steps 2 and 4 are skipped and step 5 runs at once.
@@ -47,16 +48,17 @@ class TransferService
         private VfdClient $vfd,
         private TierLimitService $limits,
         private TransactionHashService $hashes,
+        private TransferSettings $settings,
     ) {}
 
     /** Charges for a bank transfer of $amount. */
     public function fees(float $amount): array
     {
-        $vfdCharge = round((float) config('transfers.vfd_charge', 10), 2);
-        $stampDuty = $amount >= (float) config('transfers.stamp_duty_threshold', 10000)
-            ? round((float) config('transfers.stamp_duty', 50), 2)
+        $vfdCharge = round($this->settings->get('vfd_charge'), 2);
+        $stampDuty = $amount >= $this->settings->get('stamp_duty_threshold')
+            ? round($this->settings->get('stamp_duty'), 2)
             : 0.0;
-        $ownFee = round((float) config('transfers.securevest_fee', 5), 2);
+        $ownFee = round($this->settings->get('securevest_fee'), 2);
         $feeTotal = round($vfdCharge + $stampDuty + $ownFee, 2);
 
         return [
