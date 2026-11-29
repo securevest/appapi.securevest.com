@@ -17,4 +17,4 @@ Schedule::command('bills:resolve-pending')->everyFiveMinutes();
 
 Schedule::command('transactions:verify-chains')->daily();
 
-// 9|Tu7fz7hayMvHuFUcQ9c4DmqiltiAFhOBlbY4Tfr4440ccc0c
+Schedule::command('aml:monitor')->everyFifteenMinutes()->withoutOverlapping();
