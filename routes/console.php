@@ -28,3 +28,5 @@ Schedule::command('transfers:sweep-fees')->everyFiveMinutes()->withoutOverlappin
 Schedule::command('fx:settle-conversions')->everyFiveMinutes()->withoutOverlapping();
 
 Schedule::command('cards:settle-operations')->everyFiveMinutes()->withoutOverlapping();
+
+Schedule::command('reconcile:vfd')->dailyAt('02:30')->withoutOverlapping();

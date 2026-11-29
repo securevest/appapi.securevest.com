@@ -10,6 +10,7 @@ use App\Http\Controllers\Admin\AdminCardsController;
 use App\Http\Controllers\Admin\AdminManagementController;
 use App\Http\Controllers\Admin\AdminMfaController;
 use App\Http\Controllers\Admin\AdminPasswordController;
+use App\Http\Controllers\Admin\AdminReconciliationController;
 use App\Http\Controllers\Admin\AdminSavingsController;
 use App\Http\Controllers\Admin\AdminScreeningController;
 use App\Http\Controllers\Admin\AdminSecurityEventsController;
@@ -245,6 +246,11 @@ Route::prefix('admin')->group(function () {
         // Finance (CFO) and super admin: money settings.
         Route::middleware('admin.role:super_admin,finance')->group(function () {
             Route::post('cards/operations/{cardOperation}/resolve', [AdminCardsController::class, 'resolve'])->whereNumber('cardOperation');
+
+            Route::get('reconciliation/runs', [AdminReconciliationController::class, 'index']);
+            Route::post('reconciliation/runs', [AdminReconciliationController::class, 'start']);
+            Route::get('reconciliation/runs/{run}', [AdminReconciliationController::class, 'show'])->whereNumber('run');
+            Route::post('reconciliation/items/{item}/resolve', [AdminReconciliationController::class, 'resolve'])->whereNumber('item');
 
             Route::get('settings', [AdminSettingsController::class, 'index']);
             Route::put('settings/{group}/{key}', [AdminSettingsController::class, 'update'])
