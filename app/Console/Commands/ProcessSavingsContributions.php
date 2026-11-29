@@ -3,22 +3,19 @@
 namespace App\Console\Commands;
 
 use App\Models\SavingsPlan;
-use App\Models\Transaction;
-use App\Models\TransactionCategory;
+use App\Models\User;
 use App\Services\ActivityLogger;
-use App\Services\TransactionHashService;
+use App\Services\SavingsLedger;
 use Illuminate\Console\Command;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
-use Illuminate\Support\Str;
 
 class ProcessSavingsContributions extends Command
 {
-    
     protected $signature = 'savings:process-contributions';
     protected $description = 'Debit due recurring contributions for Target and Flexi (AutoSave) plans.';
 
-    public function handle(): int
+    public function handle(SavingsLedger $ledger): int
     {
         $currentHour = now()->hour;
 
@@ -32,9 +29,8 @@ class ProcessSavingsContributions extends Command
             });
 
         if ($currentHour === 1) {
-            // The default hourly slot: pick up every plan that isn't using
-            // custom timing, plus any custom-time plan whose chosen hour is
-            // also 1 (avoids double-processing those in two branches).
+            // The default slot: every plan not using custom timing, plus
+            // custom-time plans whose chosen hour is also 1.
             $query->where(function ($q) use ($currentHour) {
                 $q->where('custom_deduction_time', false)
                     ->orWhere(function ($q2) use ($currentHour) {
@@ -43,88 +39,87 @@ class ProcessSavingsContributions extends Command
                     });
             });
         } else {
-            // Every other hour: only plans with a custom time matching
-            // this specific hour are due.
+            // Every other hour: only custom-time plans due at this hour.
             $query->where('custom_deduction_time', true)
                 ->whereRaw('HOUR(deduction_time) = ?', [$currentHour]);
         }
 
-        $duePlans = $query->get();
+        $planIds = $query->pluck('id');
 
-        $this->info("Found {$duePlans->count()} plan(s) due for contribution this hour.");
+        $this->info("Found {$planIds->count()} plan(s) due for contribution this hour.");
 
-        foreach ($duePlans as $plan) {
-            $this->processSinglePlan($plan);
+        foreach ($planIds as $planId) {
+            try {
+                $this->processSinglePlan($planId, $ledger);
+            } catch (\Throwable $e) {
+                report($e);
+                $this->error("Plan {$planId} failed: {$e->getMessage()}");
+            }
         }
 
         return self::SUCCESS;
     }
 
-    private function processSinglePlan(SavingsPlan $plan): void
+    private function processSinglePlan(int $planId, SavingsLedger $ledger): void
     {
-        $user = $plan->user;
+        DB::transaction(function () use ($planId, $ledger) {
+            // Lock order: user, then plan (same as the app).
+            $userId = SavingsPlan::whereKey($planId)->value('user_id');
+            $user = User::whereKey($userId)->lockForUpdate()->first();
+            $plan = SavingsPlan::whereKey($planId)->lockForUpdate()->first();
 
-        $amount = (float) $plan->contribution_amount;
+            // Re-check after locking: the customer may have withdrawn, completed
+            // or paused the plan since it was selected, or it already ran.
+            if (!$user || !$plan
+                || $plan->status !== 'active'
+                || !$plan->auto_debit
+                || $plan->next_contribution_date?->gt(today())) {
+                return;
+            }
 
-        // Target plans cap the final contribution at what's left to reach
-        // the goal. Flexi has no cap — full amount every cycle.
-        if ($plan->type === 'target') {
-            $remaining = $plan->target_amount - $plan->saved_amount;
-            $amount = min($amount, (float) $remaining);
-        }
+            $amount = (float) $plan->contribution_amount;
 
-        if ($amount <= 0) {
-            return;
-        }
+            // Target plans cap the final contribution at what is left to reach
+            // the goal. Flexi has no cap.
+            if ($plan->type === 'target') {
+                $amount = min($amount, round((float) $plan->target_amount - (float) $plan->saved_amount, 2));
+            }
 
-        if ($user->ngn_balance < $amount) {
-            Log::info("Skipped contribution for plan {$plan->id} ({$plan->type}): insufficient balance.");
-            ActivityLogger::log(
-                userId: $user->id,
-                action: 'savings_contribution_skipped',
-                description: "Insufficient balance for '{$plan->title}' contribution of ₦{$amount}",
-                metadata: ['plan_id' => $plan->id, 'type' => $plan->type],
-            );
-            $this->advanceNextContributionDate($plan);
-            return;
-        }
+            $amount = round($amount, 2);
 
-        DB::transaction(function () use ($plan, $user, $amount) {
-            $balanceBefore = $user->ngn_balance;
-            $balanceAfter = $balanceBefore - $amount;
+            if ($amount <= 0) {
+                return;
+            }
 
+            if ((float) $user->ngn_balance < $amount) {
+                Log::info("Skipped contribution for plan {$plan->id} ({$plan->type}): insufficient balance.");
+
+                ActivityLogger::log(
+                    userId: $user->id,
+                    action: 'savings_contribution_skipped',
+                    description: "Insufficient balance for '{$plan->title}' contribution of ₦{$amount}",
+                    metadata: ['plan_id' => $plan->id, 'type' => $plan->type],
+                );
+
+                $this->advanceNextContributionDate($plan);
+                return;
+            }
+
+            $balanceBefore = (float) $user->ngn_balance;
+            $balanceAfter = round($balanceBefore - $amount, 2);
             $user->forceFill(['ngn_balance' => $balanceAfter])->save();
 
-            $newSavedAmount = $plan->saved_amount + $amount;
+            $newSavedAmount = round((float) $plan->saved_amount + $amount, 2);
             $plan->forceFill(['saved_amount' => $newSavedAmount])->save();
 
-            $category = TransactionCategory::where('slug', 'savings')->first();
-            $txn = Transaction::create([
-                'reference' => 'SAV-' . Str::upper(Str::random(12)),
-                'user_id' => $user->id,
-                'transaction_category_id' => $category?->id,
-                'type' => 'debit',
-                'channel' => 'app',
-                'currency' => 'NGN',
-                'amount' => $amount,
-                'fee' => 0,
-                'total_amount' => $amount,
-                'ngn_balance_before' => $balanceBefore,
-                'ngn_balance_after' => $balanceAfter,
-                'usd_balance_before' => $user->usd_balance,
-                'usd_balance_after' => $user->usd_balance,
-                'status' => 'successful',
-                'initiated_at' => now(),
-                'completed_at' => now(),
-                'provider' => 'internal_wallet_transfer',
-                'narration' => ($plan->type === 'target' ? 'Target' : 'Flexi AutoSave') . " contribution: {$plan->title}",
-            ]);
-
-            app(TransactionHashService::class)->chainAndSave($txn);
+            $ledger->record(
+                $user, 'debit', $amount, $balanceBefore, $balanceAfter,
+                ($plan->type === 'target' ? 'Target' : 'Flexi AutoSave') . " contribution: {$plan->title}",
+            );
 
             $this->advanceNextContributionDate($plan);
 
-            if ($plan->type === 'target' && $newSavedAmount >= $plan->target_amount) {
+            if ($plan->type === 'target' && $newSavedAmount >= (float) $plan->target_amount) {
                 $plan->forceFill([
                     'status' => 'completed',
                     'completed_at' => now(),

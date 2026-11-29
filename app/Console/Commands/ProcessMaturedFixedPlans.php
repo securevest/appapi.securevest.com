@@ -3,86 +3,77 @@
 namespace App\Console\Commands;
 
 use App\Models\SavingsPlan;
-use App\Models\Transaction;
-use App\Models\TransactionCategory;
+use App\Models\User;
 use App\Services\ActivityLogger;
+use App\Services\SavingsLedger;
 use App\Services\SavingsSettingsService;
-use App\Services\TransactionHashService;
 use Illuminate\Console\Command;
 use Illuminate\Support\Facades\DB;
-use Illuminate\Support\Str;
 
 class ProcessMaturedFixedPlans extends Command
 {
-    
     protected $signature = 'savings:process-matured-fixed-plans';
     protected $description = 'Credit principal + interest back to wallet for Fixed savings plans that have reached maturity.';
 
-    public function handle(SavingsSettingsService $settings): int
+    public function handle(SavingsSettingsService $settings, SavingsLedger $ledger): int
     {
-        $maturedPlans = SavingsPlan::where('type', 'fixed')
+        $planIds = SavingsPlan::where('type', 'fixed')
             ->where('status', 'active')
             ->whereDate('maturity_date', '<=', now()->toDateString())
-            ->get();
+            ->pluck('id');
 
-        $this->info("Found {$maturedPlans->count()} matured Fixed plan(s).");
+        $this->info("Found {$planIds->count()} matured Fixed plan(s).");
 
-        foreach ($maturedPlans as $plan) {
-            $this->processSinglePlan($plan, $settings);
+        foreach ($planIds as $planId) {
+            try {
+                $this->processSinglePlan($planId, $settings, $ledger);
+            } catch (\Throwable $e) {
+                // One failing plan must not stop the others.
+                report($e);
+                $this->error("Plan {$planId} failed: {$e->getMessage()}");
+            }
         }
 
         return self::SUCCESS;
     }
 
-    private function processSinglePlan(SavingsPlan $plan, SavingsSettingsService $settings): void
+    private function processSinglePlan(int $planId, SavingsSettingsService $settings, SavingsLedger $ledger): void
     {
-        $principal = (float) $plan->principal_amount;
-        $rate = $plan->interest_disabled ? 0.0 : (float) $plan->interest_rate;
-        $tenureDays = (int) $plan->tenure_days;
+        DB::transaction(function () use ($planId, $settings, $ledger) {
+            // Lock order: user, then plan (same as the app).
+            $userId = SavingsPlan::whereKey($planId)->value('user_id');
+            $user = User::whereKey($userId)->lockForUpdate()->first();
+            $plan = SavingsPlan::whereKey($planId)->lockForUpdate()->first();
 
-        $taxRate = $settings->get('withholding_tax_rate', 10.0) / 100;
+            // Re-check after locking: another run may have processed it already.
+            if (!$user || !$plan || $plan->status !== 'active' || $plan->maturity_date?->gt(today())) {
+                return;
+            }
 
-        $interestBeforeTax = $principal * ($rate / 100) * ($tenureDays / 365);
-        $withholdingTax = $plan->interest_disabled ? 0.0 : $interestBeforeTax * $taxRate;
-        $interestAfterTax = $interestBeforeTax - $withholdingTax;
-        $totalPayout = $principal + $interestAfterTax;
+            $principal = (float) $plan->principal_amount;
+            $rate = $plan->interest_disabled ? 0.0 : (float) $plan->interest_rate;
+            $tenureDays = (int) $plan->tenure_days;
+            $taxRate = $settings->get('withholding_tax_rate', 10.0) / 100;
 
-        DB::transaction(function () use ($plan, $totalPayout, $interestAfterTax, $tenureDays) {
-            $user = $plan->user;
-            $balanceBefore = $user->ngn_balance;
-            $balanceAfter = $balanceBefore + $totalPayout;
+            $interestBeforeTax = $principal * ($rate / 100) * ($tenureDays / 365);
+            $withholdingTax = $plan->interest_disabled ? 0.0 : $interestBeforeTax * $taxRate;
+            $interestAfterTax = round($interestBeforeTax - $withholdingTax, 2);
+            $totalPayout = round($principal + $interestAfterTax, 2);
 
-            $user->forceFill(['ngn_balance' => $balanceAfter])->save();
+            // 1. Pay principal + interest into the wallet.
+            $balanceBefore = (float) $user->ngn_balance;
+            $balanceAfterPayout = round($balanceBefore + $totalPayout, 2);
+            $user->forceFill(['ngn_balance' => $balanceAfterPayout])->save();
 
-            $category = TransactionCategory::where('slug', 'savings')->first();
-            $txn = Transaction::create([
-                'reference' => 'SAV-' . Str::upper(Str::random(12)),
-                'user_id' => $user->id,
-                'transaction_category_id' => $category?->id,
-                'type' => 'credit',
-                'channel' => 'app',
-                'currency' => 'NGN',
-                'amount' => $totalPayout,
-                'fee' => 0,
-                'total_amount' => $totalPayout,
-                'ngn_balance_before' => $balanceBefore,
-                'ngn_balance_after' => $balanceAfter,
-                'usd_balance_before' => $user->usd_balance,
-                'usd_balance_after' => $user->usd_balance,
-                'status' => 'successful',
-                'initiated_at' => now(),
-                'completed_at' => now(),
-                'provider' => 'internal_wallet_transfer',
-                'narration' => "Fixed savings matured: {$plan->title}",
-            ]);
-
-            app(\App\Services\TransactionHashService::class)->chainAndSave($txn);
+            $ledger->record($user, 'credit', $totalPayout, $balanceBefore, $balanceAfterPayout, "Fixed savings matured: {$plan->title}");
 
             if ($plan->auto_renew) {
-                // Roll into a fresh cycle at the same tenure/principal,
-                // re-debiting the payout as the new principal.
-                $balanceAfterRenewal = $balanceAfter - $totalPayout;
+                // 2. Move the payout back into a new cycle, with its own debit
+                //    entry so the wallet balance and the ledger stay equal.
+                $balanceAfterRenewal = round($balanceAfterPayout - $totalPayout, 2);
                 $user->forceFill(['ngn_balance' => $balanceAfterRenewal])->save();
+
+                $ledger->record($user, 'debit', $totalPayout, $balanceAfterPayout, $balanceAfterRenewal, "Fixed savings renewed: {$plan->title}");
 
                 $plan->forceFill([
                     'principal_amount' => $totalPayout,
@@ -95,22 +86,24 @@ class ProcessMaturedFixedPlans extends Command
                     userId: $user->id,
                     action: 'fixed_plan_renewed',
                     description: "Fixed plan '{$plan->title}' matured and auto-renewed with ₦{$totalPayout}",
-                    metadata: ['plan_id' => $plan->id, 'new_principal' => $totalPayout],
+                    metadata: ['plan_id' => $plan->id, 'new_principal' => $totalPayout, 'interest' => $interestAfterTax],
                 );
-            } else {
-                $plan->forceFill([
-                    'status' => 'matured',
-                    'saved_amount' => 0,
-                    'completed_at' => now(),
-                ])->save();
 
-                ActivityLogger::log(
-                    userId: $user->id,
-                    action: 'fixed_plan_matured',
-                    description: "Fixed plan '{$plan->title}' matured; ₦{$totalPayout} credited to wallet",
-                    metadata: ['plan_id' => $plan->id, 'total_payout' => $totalPayout, 'interest' => $interestAfterTax],
-                );
+                return;
             }
+
+            $plan->forceFill([
+                'status' => 'matured',
+                'saved_amount' => 0,
+                'completed_at' => now(),
+            ])->save();
+
+            ActivityLogger::log(
+                userId: $user->id,
+                action: 'fixed_plan_matured',
+                description: "Fixed plan '{$plan->title}' matured; ₦{$totalPayout} credited to wallet",
+                metadata: ['plan_id' => $plan->id, 'total_payout' => $totalPayout, 'interest' => $interestAfterTax],
+            );
         });
     }
 }
