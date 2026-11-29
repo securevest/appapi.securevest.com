@@ -1,0 +1,70 @@
+<?php
+
+namespace App\Support;
+
+/**
+ * Which settings can be changed from the dashboard, and the safe range for each.
+ * Anything not listed here cannot be changed by an admin.
+ *
+ * unit: percent | naira | usd | naira_per_usd
+ */
+final class SettingRules
+{
+    public const GROUPS = ['savings', 'transfers', 'cards', 'referrals'];
+
+    /** @return array<string, array<string, array{label: string, description: string, unit: string, min: float, max: float, integer: bool}>> */
+    public static function all(): array
+    {
+        return [
+            'savings' => [
+                'fixed_tier_1_rate' => self::rule('Fixed rate, 7 to 60 days', 'Yearly interest rate for Fixed plans of 7 to 60 days.', 'percent', 0, 40),
+                'fixed_tier_2_rate' => self::rule('Fixed rate, 61 to 180 days', 'Yearly interest rate for Fixed plans of 61 to 180 days.', 'percent', 0, 40),
+                'fixed_tier_3_rate' => self::rule('Fixed rate, 181 to 364 days', 'Yearly interest rate for Fixed plans of 181 to 364 days.', 'percent', 0, 40),
+                'fixed_tier_4_rate' => self::rule('Fixed rate, 365 to 1,000 days', 'Yearly interest rate for Fixed plans of 365 to 1,000 days.', 'percent', 0, 40),
+                'flexi_interest_rate' => self::rule('Flexi rate', 'Yearly interest rate for Flexi savings.', 'percent', 0, 40),
+                'fixed_early_withdrawal_penalty_rate' => self::rule('Early withdrawal penalty', 'Taken from the principal when a Fixed plan is broken before maturity.', 'percent', 0, 10),
+                'withholding_tax_rate' => self::rule('Withholding tax', 'Deducted from interest earned.', 'percent', 0, 30),
+                'fixed_min_amount' => self::rule('Minimum Fixed plan', 'Smallest principal for a Fixed plan.', 'naira', 100, 10000000, true),
+                'target_min_amount' => self::rule('Minimum Target amount', 'Smallest target for a Target plan.', 'naira', 100, 10000000, true),
+                'flexi_min_amount' => self::rule('Minimum Flexi start', 'Smallest starting amount for a Flexi plan.', 'naira', 0, 1000000, true),
+            ],
+            'transfers' => [
+                'securevest_fee' => self::rule('SecureVest transfer fee', "SecureVest's own charge on each bank transfer, added to VFD's charge.", 'naira', 0, 1000),
+                'vfd_charge' => self::rule('VFD transfer charge', 'What VFD charges SecureVest for each bank transfer. Change only when VFD changes its pricing.', 'naira', 0, 500),
+                'stamp_duty' => self::rule('Stamp duty', 'Electronic money transfer levy on bank transfers at or above the threshold.', 'naira', 0, 500),
+                'stamp_duty_threshold' => self::rule('Stamp duty applies from', 'Bank transfers of this amount or more pay stamp duty.', 'naira', 0, 10000000),
+            ],
+            'cards' => [
+                'virtual_ngn_fee' => self::rule('Virtual NGN card fee', 'Issuance fee for a virtual Naira (Verve) card.', 'naira', 0, 10000),
+                'physical_ngn_fee' => self::rule('Physical NGN card fee', 'Issuance fee for a physical Naira (Verve) card.', 'naira', 0, 20000),
+                'virtual_usd_fee' => self::rule('Virtual USD card fee', 'Issuance fee for a virtual Dollar (Visa) card.', 'usd', 0, 100),
+                'usd_ngn_rate' => self::rule('Dollar rate for card top-ups', 'Naira charged per 1 US dollar when topping up a USD card.', 'naira_per_usd', 100, 10000),
+            ],
+            'referrals' => [
+                'referral_reward_amount' => self::rule('Referral reward', 'Paid to the referrer when the person they referred completes identity verification.', 'naira', 0, 10000),
+            ],
+        ];
+    }
+
+    public static function find(string $group, string $key): ?array
+    {
+        return self::all()[$group][$key] ?? null;
+    }
+
+    public static function format(float $value, string $unit): string
+    {
+        $n = number_format($value, 2);
+
+        return match ($unit) {
+            'percent' => "{$n}%",
+            'usd' => "\${$n}",
+            'naira_per_usd' => "₦{$n} per \$1",
+            default => "₦{$n}",
+        };
+    }
+
+    private static function rule(string $label, string $description, string $unit, float $min, float $max, bool $integer = false): array
+    {
+        return compact('label', 'description', 'unit', 'min', 'max', 'integer');
+    }
+}

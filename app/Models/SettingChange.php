@@ -4,12 +4,12 @@ namespace App\Models;
 
 use Illuminate\Database\Eloquent\Model;
 
-/** Append-only: one row per change to a transfer charge. */
-class TransferSettingChange extends Model
+/** Append-only: one row per change to an admin setting. */
+class SettingChange extends Model
 {
     public const UPDATED_AT = null;
 
-    protected $fillable = ['key', 'old_value', 'new_value', 'reason', 'admin_id', 'admin_name', 'admin_email', 'ip_address'];
+    protected $fillable = ['group', 'key', 'old_value', 'new_value', 'reason', 'admin_id', 'admin_name', 'admin_email', 'ip_address'];
 
     protected function casts(): array
     {
