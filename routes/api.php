@@ -12,6 +12,7 @@ use App\Http\Controllers\Admin\AdminMfaController;
 use App\Http\Controllers\Admin\AdminPasswordController;
 use App\Http\Controllers\Admin\AdminReferralSettingsController;
 use App\Http\Controllers\Admin\AdminSavingsSettingsController;
+use App\Http\Controllers\Admin\AdminScreeningController;
 use App\Http\Controllers\Admin\AdminSecurityEventsController;
 use App\Http\Controllers\Admin\AdminUserController;
 use App\Http\Controllers\Auth\AuthController;
@@ -26,6 +27,7 @@ use App\Http\Controllers\ReferralController;
 use App\Http\Controllers\SavingsController;
 use App\Http\Controllers\TransactionController;
 use App\Http\Controllers\TransferController;
+use App\Http\Middleware\EnsureScreeningCleared;
 use Illuminate\Support\Facades\Route;
 
 /*
@@ -118,8 +120,9 @@ Route::middleware('app.origin')->group(function () {
         Route::get('cards/{cardRequest}/transaction', [CardsController::class, 'transaction']);
         Route::get('referrals', [ReferralController::class, 'show']);
 
-        // Money movement: ledger check + idempotency + per-user limit.
-        Route::middleware(['balance.integrity', 'idempotent', 'throttle:transactions'])->group(function () {
+        // Money movement: Tier 1 KYC + sanctions screening cleared, ledger check,
+        // idempotency, per-user limit.
+        Route::middleware([EnsureScreeningCleared::class, 'balance.integrity', 'idempotent', 'throttle:transactions'])->group(function () {
             Route::post('transfer/send', [TransferController::class, 'send']);
             Route::post('transfer/send-to-user', [TransferController::class, 'sendToUser']);
             Route::post('savings', [SavingsController::class, 'store']);
@@ -138,8 +141,8 @@ Route::middleware('app.origin')->group(function () {
 // Roles:
 //   super_admin  admin accounts and access; everything else
 //   finance      (CFO) savings, rates, fees, referral amount, bill prices, reconciliation
-//   compliance   (MLCO) unlock/deactivate, risk overrides, AML alerts,
-//                security events, audit log and exports
+//   compliance   (MLCO) sanctions screening, unlock/deactivate, risk overrides,
+//                AML alerts, security events, audit log and exports
 //   support      customer look-up, suspend, card requests
 //
 // Every admin signs in with password + authenticator app.
@@ -176,6 +179,12 @@ Route::prefix('admin')->group(function () {
 
         // Compliance (MLCO) and super admin.
         Route::middleware('admin.role:super_admin,compliance')->group(function () {
+            Route::get('screening/summary', [AdminScreeningController::class, 'summary']);
+            Route::get('screening/queue', [AdminScreeningController::class, 'index']);
+            Route::get('screening/export', [AdminScreeningController::class, 'export']);
+            Route::get('screening/users/{user}', [AdminScreeningController::class, 'show']);
+            Route::post('screening/users/{user}', [AdminScreeningController::class, 'decide']);
+
             Route::post('users/{user}/unlock', [AdminUserController::class, 'unlock']);
             Route::post('users/{user}/deactivate', [AdminUserController::class, 'deactivate']);
             Route::post('users/{user}/risk-override', [AdminAmlController::class, 'riskOverride']);
