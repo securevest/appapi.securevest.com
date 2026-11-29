@@ -11,7 +11,7 @@ use App\Models\FavoriteBeneficiary;
 use App\Models\Transaction;
 use App\Models\TransferOrder;
 use App\Models\User;
-use App\Services\ActivityLogger;
+use App\Services\PinGuard;
 use App\Services\TierLimitService;
 use App\Services\TransferService;
 use App\Services\TransferSettings;
@@ -19,7 +19,6 @@ use App\Services\TransferSimulatorService;
 use App\Services\Vfd\VfdBankService;
 use App\Services\Vfd\VfdClient;
 use Illuminate\Http\Request;
-use Illuminate\Support\Facades\Hash;
 use Illuminate\Validation\ValidationException;
 
 /**
@@ -27,20 +26,19 @@ use Illuminate\Validation\ValidationException;
  *   - bank transfers: amount + VFD charge + stamp duty (from the threshold) + SecureVest fee
  *   - transfers between SecureVest customers: free
  * Charges are set by finance on the dashboard. Daily limits apply to the
- * amount plus charges. Responses:
+ * amount plus charges. The transaction PIN is checked by PinGuard.
+ * Responses:
  *   successful -> 200   processing -> 202   failed (money returned) -> 422
  */
 class TransferController extends Controller
 {
-    private const PIN_MAX_ATTEMPTS = 5;
-    private const PIN_LOCKOUT_MINUTES = 15;
-
     public function __construct(
         private TierLimitService $tierLimits,
         private TransferService $transfers,
         private TransferSettings $transferSettings,
         private VfdBankService $banks,
         private VfdClient $vfd,
+        private PinGuard $pins,
     ) {}
 
     public function banks()
@@ -101,7 +99,7 @@ class TransferController extends Controller
             throw ValidationException::withMessages(['amount' => ['Please verify your identity before sending money.']]);
         }
 
-        $this->assertValidPin($user, (string) $data['pin']);
+        $this->pins->check($user, (string) $data['pin'], $request);
 
         $bank = $this->banks->find($data['bank_code']);
 
@@ -150,7 +148,7 @@ class TransferController extends Controller
             throw ValidationException::withMessages(['amount' => ['Please verify your identity before sending money.']]);
         }
 
-        $this->assertValidPin($sender, (string) $data['pin']);
+        $this->pins->check($sender, (string) $data['pin'], $request);
 
         try {
             $order = $this->transfers->sendToUser($sender, $recipient, (float) $data['amount'], $data['narration'] ?? null, $request);
@@ -356,54 +354,5 @@ class TransferController extends Controller
                 'status' => 'processing',
             ] + $base, 202),
         };
-    }
-
-    /**
-     * Transaction PIN check with lockout, shared by send() and sendToUser().
-     * Same pattern as PinController::verify().
-     */
-    private function assertValidPin(User $user, string $pin): void
-    {
-        $lockoutKey = "pin_lockout_until_{$user->id}";
-        $attemptsKey = "pin_attempts_{$user->id}";
-
-        // The lockout expiry is stored as a plain Unix timestamp (int), never
-        // a Carbon object: the cache is configured not to unserialize objects.
-        $lockedUntil = (int) cache()->get($lockoutKey, 0);
-
-        if ($lockedUntil > now()->getTimestamp()) {
-            $secondsLeft = $lockedUntil - now()->getTimestamp();
-            throw ValidationException::withMessages(['pin' => ["Too many attempts. Try again in {$secondsLeft} seconds."]]);
-        }
-
-        if (!$user->pin || !Hash::check($pin, $user->pin)) {
-            $attempts = cache()->increment($attemptsKey);
-            cache()->put($attemptsKey, $attempts, now()->addMinutes(self::PIN_LOCKOUT_MINUTES));
-
-            if ($attempts >= self::PIN_MAX_ATTEMPTS) {
-                cache()->put(
-                    $lockoutKey,
-                    now()->addMinutes(self::PIN_LOCKOUT_MINUTES)->getTimestamp(),
-                    now()->addMinutes(self::PIN_LOCKOUT_MINUTES),
-                );
-                cache()->forget($attemptsKey);
-
-                ActivityLogger::log(
-                    userId: $user->id,
-                    action: 'pin_locked_out',
-                    description: 'Transaction PIN locked after too many failed attempts.',
-                    request: request(),
-                    subject: $user,
-                );
-
-                throw ValidationException::withMessages(['pin' => ['Too many attempts. Please try again in ' . self::PIN_LOCKOUT_MINUTES . ' minutes.']]);
-            }
-
-            $remaining = self::PIN_MAX_ATTEMPTS - $attempts;
-            throw ValidationException::withMessages(['pin' => ["Incorrect PIN. {$remaining} attempt" . ($remaining === 1 ? '' : 's') . ' left.']]);
-        }
-
-        cache()->forget($attemptsKey);
-        cache()->forget($lockoutKey);
     }
 }
