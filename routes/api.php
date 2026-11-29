@@ -10,6 +10,7 @@ use App\Http\Controllers\Admin\AdminCardsController;
 use App\Http\Controllers\Admin\AdminManagementController;
 use App\Http\Controllers\Admin\AdminMfaController;
 use App\Http\Controllers\Admin\AdminPasswordController;
+use App\Http\Controllers\Admin\AdminSavingsController;
 use App\Http\Controllers\Admin\AdminScreeningController;
 use App\Http\Controllers\Admin\AdminSecurityEventsController;
 use App\Http\Controllers\Admin\AdminSettingsController;
@@ -232,6 +233,13 @@ Route::prefix('admin')->group(function () {
 
             Route::get('audit-logs', [AdminAuditLogController::class, 'index']);
             Route::get('audit-logs/export', [AdminAuditLogController::class, 'export']);
+        });
+
+        // Savings overview (read-only): finance, support and super admin.
+        Route::middleware('admin.role:super_admin,finance,support')->group(function () {
+            Route::get('savings/summary', [AdminSavingsController::class, 'summary']);
+            Route::get('savings/plans', [AdminSavingsController::class, 'plans']);
+            Route::get('savings/movements', [AdminSavingsController::class, 'movements']);
         });
 
         // Finance (CFO) and super admin: money settings.

@@ -2,6 +2,8 @@
 
 namespace App\Services;
 
+use App\Models\CardOperation;
+use App\Models\CurrencyConversion;
 use App\Models\SavingsMovement;
 use App\Models\Transaction;
 use App\Models\TransferOrder;
@@ -17,10 +19,12 @@ use Illuminate\Validation\ValidationException;
  * Maximum balances follow CBN's tiers:
  *   Tier 1 ₦300,000 | Tier 2 ₦500,000 | Tier 3 no cap
  *
- * "Spent today" is every debit today INCLUDING fees (total_amount), less
- * anything returned today: failed transfers and savings deposits the bank
- * reversed. Reserved transfers count straight away, so several started at
- * once can't add up to more than the limit.
+ * "Spent today" is every NAIRA debit today INCLUDING fees (total_amount),
+ * less anything returned today: failed transfers, savings deposits the bank
+ * reversed, Naira-to-dollar conversions that were reversed, and card payments
+ * made in Naira that were refunded. Dollar debits are not Naira and never
+ * count. Reserved items count straight away, so several started at once
+ * can't add up to more than the limit.
  */
 class TierLimitService
 {
@@ -58,6 +62,7 @@ class TierLimitService
 
         $debits = (float) Transaction::where('user_id', $user->id)
             ->where('type', 'debit')
+            ->where('currency', 'NGN')
             ->where('status', 'successful')
             ->whereDate('created_at', $today)
             ->sum('total_amount');
@@ -73,7 +78,19 @@ class TierLimitService
             ->whereDate('created_at', $today)
             ->sum('amount');
 
-        return max(0, round($debits - $failedTransfers - $reversedSavings, 2));
+        $reversedConversions = (float) CurrencyConversion::where('user_id', $user->id)
+            ->where('direction', CurrencyConversion::NGN_TO_USD)
+            ->where('status', CurrencyConversion::REVERSED)
+            ->whereDate('created_at', $today)
+            ->sum('ngn_amount');
+
+        $refundedCardPayments = (float) CardOperation::where('user_id', $user->id)
+            ->where('paid_in', 'NGN')
+            ->where('status', CardOperation::REVERSED)
+            ->whereDate('created_at', $today)
+            ->sum('ngn_amount');
+
+        return max(0, round($debits - $failedTransfers - $reversedSavings - $reversedConversions - $refundedCardPayments, 2));
     }
 
     public function remainingDailyLimit(User $user): float
@@ -81,7 +98,7 @@ class TierLimitService
         return max(0, round($this->dailyLimitFor($user) - $this->amountSpentToday($user), 2));
     }
 
-    /** $amount includes any fees. */
+    /** $amount is in Naira and includes any fees. */
     public function assertWithinLimit(User $user, float $amount): void
     {
         $remaining = $this->remainingDailyLimit($user);
