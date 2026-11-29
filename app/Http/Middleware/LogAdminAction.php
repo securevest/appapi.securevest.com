@@ -13,8 +13,8 @@ use Symfony\Component\HttpFoundation\Response;
  * Writes an admin_audit_logs row for:
  *  - every admin request that changes something (POST, PUT, PATCH, DELETE),
  *    whatever the outcome (success, validation error, role denied), and
- *  - every view of a customer's record (GET api/admin/users/*), because that
- *    is access to personal data.
+ *  - every read of personal or case data: a customer's record, an AML alert,
+ *    and any export.
  *
  * Secrets in the request body are never stored.
  * A logging failure never breaks the admin's request; it is reported instead.
@@ -29,6 +29,12 @@ class LogAdminAction
         'mfa_token',
         'pin',
         'token',
+    ];
+
+    private const LOGGED_READS = [
+        'api/admin/users/*',
+        'api/admin/aml/alerts/*',
+        'api/admin/*/export',
     ];
 
     public function handle(Request $request, Closure $next): Response
@@ -52,7 +58,7 @@ class LogAdminAction
             return true;
         }
 
-        return $request->is('api/admin/users/*');
+        return $request->is(...self::LOGGED_READS);
     }
 
     private function record(Request $request, Response $response): void

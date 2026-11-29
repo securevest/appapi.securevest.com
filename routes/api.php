@@ -1,6 +1,7 @@
 <?php
 
 use App\Http\Controllers\AccountSecurityController;
+use App\Http\Controllers\Admin\AdminAmlController;
 use App\Http\Controllers\Admin\AdminAuditLogController;
 use App\Http\Controllers\Admin\AdminAuthController;
 use App\Http\Controllers\Admin\AdminBillProvidersController;
@@ -132,10 +133,12 @@ Route::middleware('app.origin')->group(function () {
 //
 // Roles:
 //   super_admin  everything
-//   compliance   (MLCO) users, unlock/deactivate, security events, audit log
+//   compliance   (MLCO) users, unlock/deactivate, risk overrides, AML alerts,
+//                security events, audit log and exports
 //   support      users, suspend, card requests
 //
-// admin.audit records every change and every view of a customer record.
+// admin.audit records every change, every view of customer or case data,
+// and every export.
 Route::prefix('admin')->group(function () {
     // Two-step admin sign-in: password -> emailed code (AUTH-07).
     Route::post('login', [AdminAuthController::class, 'login'])->middleware('throttle:admin-login');
@@ -151,15 +154,25 @@ Route::prefix('admin')->group(function () {
         Route::get('users/{user}/activity-logs', [AdminUserController::class, 'activityLogs']);
         Route::post('users/{user}/suspend', [AdminUserController::class, 'suspend']);
 
-        // Lifting a suspension or closing an account needs compliance sign-off.
+        // Compliance (MLCO) and super admin.
         Route::middleware('admin.role:super_admin,compliance')->group(function () {
             Route::post('users/{user}/unlock', [AdminUserController::class, 'unlock']);
             Route::post('users/{user}/deactivate', [AdminUserController::class, 'deactivate']);
+            Route::post('users/{user}/risk-override', [AdminAmlController::class, 'riskOverride']);
+
+            Route::get('aml/summary', [AdminAmlController::class, 'summary']);
+            Route::get('aml/alerts', [AdminAmlController::class, 'index']);
+            Route::get('aml/alerts/export', [AdminAmlController::class, 'export']);
+            Route::get('aml/alerts/{amlAlert}', [AdminAmlController::class, 'show'])->whereNumber('amlAlert');
+            Route::post('aml/alerts/{amlAlert}/review', [AdminAmlController::class, 'review'])->whereNumber('amlAlert');
+            Route::post('aml/alerts/{amlAlert}/dismiss', [AdminAmlController::class, 'dismiss'])->whereNumber('amlAlert');
+            Route::post('aml/alerts/{amlAlert}/escalate', [AdminAmlController::class, 'escalate'])->whereNumber('amlAlert');
 
             Route::get('security-events', [AdminSecurityEventsController::class, 'index']);
             Route::post('security-events/{securityEvent}/reviewed', [AdminSecurityEventsController::class, 'markReviewed']);
 
             Route::get('audit-logs', [AdminAuditLogController::class, 'index']);
+            Route::get('audit-logs/export', [AdminAuditLogController::class, 'export']);
         });
 
         // Card operations.

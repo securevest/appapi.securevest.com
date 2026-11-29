@@ -16,6 +16,7 @@ class AmlAlert extends Model
     ];
 
     public const STATUSES = ['open', 'under_review', 'escalated', 'dismissed'];
+    public const SEVERITIES = ['low', 'medium', 'high'];
 
     protected $fillable = [
         'user_id', 'rule', 'severity', 'window_key', 'summary', 'details',
@@ -39,5 +40,10 @@ class AmlAlert extends Model
     public function reviewer()
     {
         return $this->belongsTo(Admin::class, 'reviewed_by');
+    }
+
+    public function actions()
+    {
+        return $this->hasMany(AmlAlertAction::class)->orderBy('id');
     }
 }
