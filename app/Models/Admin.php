@@ -15,6 +15,8 @@ use Laravel\Sanctum\HasApiTokens;
  * @property string $role
  * @property \Illuminate\Support\Carbon|null $last_login_at
  * @property bool $is_active
+ * @property bool $must_change_password
+ * @property \Illuminate\Support\Carbon|null $password_changed_at
  * @property \Illuminate\Support\Carbon|null $email_verified_at
  * @property string|null $remember_token
  * @property \Illuminate\Support\Carbon|null $created_at
@@ -43,8 +45,10 @@ class Admin extends Authenticatable
         return [
             'email_verified_at' => 'datetime',
             'last_login_at' => 'datetime',
+            'password_changed_at' => 'datetime',
             'password' => 'hashed',
             'is_active' => 'boolean',
+            'must_change_password' => 'boolean',
         ];
     }
 

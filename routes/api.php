@@ -8,6 +8,7 @@ use App\Http\Controllers\Admin\AdminBillProvidersController;
 use App\Http\Controllers\Admin\AdminCardRequestsController;
 use App\Http\Controllers\Admin\AdminCardSettingsController;
 use App\Http\Controllers\Admin\AdminManagementController;
+use App\Http\Controllers\Admin\AdminPasswordController;
 use App\Http\Controllers\Admin\AdminReferralSettingsController;
 use App\Http\Controllers\Admin\AdminSavingsSettingsController;
 use App\Http\Controllers\Admin\AdminSecurityEventsController;
@@ -140,7 +141,7 @@ Route::middleware('app.origin')->group(function () {
 //                security events, audit log and exports
 //   support      customer look-up, suspend, card requests
 //
-// Every role can view customers and suspend for fraud.
+// Every role can view customers, suspend for fraud and change its own password.
 // admin.audit records every change, every view of customer or case data,
 // and every export.
 Route::prefix('admin')->group(function () {
@@ -148,9 +149,17 @@ Route::prefix('admin')->group(function () {
     Route::post('login', [AdminAuthController::class, 'login'])->middleware('throttle:admin-login');
     Route::post('login/verify', [AdminAuthController::class, 'verifyLogin'])->middleware('throttle:admin-login');
 
+    // Forgot password (not signed in).
+    Route::post('password/forgot', [AdminPasswordController::class, 'forgot'])->middleware('throttle:admin-login');
+    Route::post('password/reset', [AdminPasswordController::class, 'reset'])->middleware('throttle:admin-login');
+
     Route::middleware(['auth:sanctum', 'is.admin', 'admin.audit', 'throttle:api-user'])->group(function () {
         Route::post('logout', [AdminAuthController::class, 'logout']);
         Route::get('me', [AdminAuthController::class, 'me']);
+
+        // Change own password (every role).
+        Route::post('password/change/request', [AdminPasswordController::class, 'requestChange']);
+        Route::post('password/change', [AdminPasswordController::class, 'change']);
 
         // Users: every admin role can view and suspend.
         Route::get('users', [AdminUserController::class, 'index']);
@@ -212,6 +221,7 @@ Route::prefix('admin')->group(function () {
             Route::get('admins', [AdminManagementController::class, 'index']);
             Route::post('admins', [AdminManagementController::class, 'store']);
             Route::post('admins/{admin}/deactivate', [AdminManagementController::class, 'deactivate']);
+            Route::post('admins/{admin}/force-password-reset', [AdminPasswordController::class, 'forceReset']);
         });
     });
 });

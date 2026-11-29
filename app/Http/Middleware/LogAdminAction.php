@@ -27,6 +27,7 @@ class LogAdminAction
         'current_password',
         'code',
         'mfa_token',
+        'change_token',
         'pin',
         'token',
     ];

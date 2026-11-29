@@ -24,11 +24,10 @@ use Illuminate\Validation\ValidationException;
  * The code is valid for 10 minutes and is destroyed after 5 wrong attempts.
  * Admin API tokens expire after 8 hours.
  *
- * Every attempt, successful or not, is written to admin_audit_logs.
- * Logout is recorded by the LogAdminAction middleware.
+ * An admin whose password a super admin has reset (must_change_password)
+ * cannot sign in until they set a new one through "Forgot password".
  *
- * Only plain arrays/strings/ints go into the cache (no objects), because the
- * cache is configured not to unserialize objects.
+ * Every attempt, successful or not, is written to admin_audit_logs.
  */
 class AdminAuthController extends Controller
 {
@@ -36,9 +35,6 @@ class AdminAuthController extends Controller
     private const MFA_MAX_ATTEMPTS = 5;
     private const TOKEN_LIFETIME_HOURS = 8;
 
-    /**
-     * Step 1: check the password, then email a one-time code.
-     */
     public function login(AdminLoginRequest $request)
     {
         $data = $request->validated();
@@ -64,15 +60,18 @@ class AdminAuthController extends Controller
         }
 
         if (!$admin->is_active) {
-            AdminAuditLogger::log(
-                request: $request,
-                action: 'admin_login_blocked_inactive',
-                admin: $admin,
-                statusCode: 422,
-            );
+            AdminAuditLogger::log(request: $request, action: 'admin_login_blocked_inactive', admin: $admin, statusCode: 422);
 
             throw ValidationException::withMessages([
                 'email' => ['This admin account has been deactivated.'],
+            ]);
+        }
+
+        if ($admin->must_change_password) {
+            AdminAuditLogger::log(request: $request, action: 'admin_login_blocked_password_reset', admin: $admin, statusCode: 422);
+
+            throw ValidationException::withMessages([
+                'email' => ['You must set a new password before signing in. Choose "Forgot password".'],
             ]);
         }
 
@@ -95,11 +94,7 @@ class AdminAuthController extends Controller
 
         Log::info('admin_login_mfa_sent', ['admin_id' => $admin->id, 'ip' => $request->ip()]);
 
-        AdminAuditLogger::log(
-            request: $request,
-            action: 'admin_login_code_sent',
-            admin: $admin,
-        );
+        AdminAuditLogger::log(request: $request, action: 'admin_login_code_sent', admin: $admin);
 
         return response()->json([
             'message' => 'A sign-in code has been sent to your email.',
@@ -108,9 +103,6 @@ class AdminAuthController extends Controller
         ]);
     }
 
-    /**
-     * Step 2: check the emailed code and issue the API token.
-     */
     public function verifyLogin(Request $request)
     {
         $data = $request->validate([
@@ -144,13 +136,7 @@ class AdminAuthController extends Controller
                 cache()->forget($key);
                 Log::warning('admin_login_mfa_locked', ['admin_id' => $challenge['admin_id'], 'ip' => $request->ip()]);
 
-                AdminAuditLogger::log(
-                    request: $request,
-                    action: 'admin_login_code_locked',
-                    admin: $admin,
-                    statusCode: 422,
-                    metadata: ['attempts' => $challenge['attempts']],
-                );
+                AdminAuditLogger::log(request: $request, action: 'admin_login_code_locked', admin: $admin, statusCode: 422, metadata: ['attempts' => $challenge['attempts']]);
 
                 throw ValidationException::withMessages([
                     'code' => ['Too many incorrect codes. Please sign in again.'],
@@ -160,13 +146,7 @@ class AdminAuthController extends Controller
             $secondsLeft = max(1, $challenge['expires_at'] - now()->getTimestamp());
             cache()->put($key, $challenge, $secondsLeft);
 
-            AdminAuditLogger::log(
-                request: $request,
-                action: 'admin_login_code_failed',
-                admin: $admin,
-                statusCode: 422,
-                metadata: ['attempts' => $challenge['attempts']],
-            );
+            AdminAuditLogger::log(request: $request, action: 'admin_login_code_failed', admin: $admin, statusCode: 422, metadata: ['attempts' => $challenge['attempts']]);
 
             $remaining = self::MFA_MAX_ATTEMPTS - $challenge['attempts'];
             throw ValidationException::withMessages([
@@ -179,13 +159,8 @@ class AdminAuthController extends Controller
 
         $admin = Admin::find($challenge['admin_id']);
 
-        if (!$admin || !$admin->is_active) {
-            AdminAuditLogger::log(
-                request: $request,
-                action: 'admin_login_blocked_inactive',
-                admin: $admin,
-                statusCode: 422,
-            );
+        if (!$admin || !$admin->is_active || $admin->must_change_password) {
+            AdminAuditLogger::log(request: $request, action: 'admin_login_blocked_inactive', admin: $admin, statusCode: 422);
 
             throw ValidationException::withMessages([
                 'code' => ['This admin account is not available.'],
@@ -202,11 +177,7 @@ class AdminAuthController extends Controller
 
         Log::info('admin_login_success', ['admin_id' => $admin->id, 'ip' => $request->ip()]);
 
-        AdminAuditLogger::log(
-            request: $request,
-            action: 'admin_login_success',
-            admin: $admin,
-        );
+        AdminAuditLogger::log(request: $request, action: 'admin_login_success', admin: $admin);
 
         return response()->json([
             'message' => 'Login successful.',
