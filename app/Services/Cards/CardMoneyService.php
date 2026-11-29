@@ -241,6 +241,116 @@ class CardMoneyService
     }
 
     // ═════════════════════════════════════════════════════════════════════
+    // Admin review (the provider's answer was unclear)
+    // ═════════════════════════════════════════════════════════════════════
+
+    /**
+     * An admin has checked the provider's dashboard and records what really
+     * happened. Only 'review' operations can be resolved, once.
+     *
+     *   create   happened: the card is added (needs the provider's card id)   did not: refund
+     *   fund     happened: completed                                          did not: refund
+     *   withdraw happened: the dollar wallet is credited (amount - fee)      did not: nothing moved
+     */
+    public function resolveReview(CardOperation $op, bool $happened, ?string $providerCardId, \App\Models\Admin $admin, string $notes): CardOperation
+    {
+        return WalletLock::run($op->user_id, function () use ($op, $happened, $providerCardId, $admin, $notes) {
+            $op = $op->fresh();
+
+            if ($op->status !== CardOperation::REVIEW) {
+                throw ValidationException::withMessages(['outcome' => ['This operation is no longer waiting for review.']]);
+            }
+
+            $stamp = ['reviewed_by_admin_id' => $admin->id, 'review_notes' => mb_substr(trim($notes), 0, 1000), 'reviewed_at' => now()];
+            $summary = $happened ? 'confirmed it happened' : 'confirmed it did not happen';
+
+            if (!$happened && $op->operation !== CardOperation::WITHDRAW) {
+                $op->forceFill($stamp + ['status' => CardOperation::CHARGED])->save();
+                $this->refund($op->fresh(), 'Checked with the card provider: it did not happen.');
+                $this->log($op->fresh(), 'card_review_resolved', "Admin {$admin->email} {$summary}; refunded");
+
+                return $op->fresh();
+            }
+
+            if ($op->operation === CardOperation::WITHDRAW) {
+                DB::transaction(function () use ($op, $happened, $stamp) {
+                    $locked = User::whereKey($op->user_id)->lockForUpdate()->firstOrFail();
+                    $o = CardOperation::whereKey($op->id)->lockForUpdate()->firstOrFail();
+
+                    if ($o->status !== CardOperation::REVIEW) {
+                        return;
+                    }
+
+                    if (!$happened) {
+                        $o->forceFill($stamp + ['status' => CardOperation::FAILED, 'failure_reason' => 'Checked with the card provider: nothing left the card.', 'completed_at' => now()])->save();
+
+                        return;
+                    }
+
+                    $credit = $this->post($locked, 'credit', 'USD', $this->money($o->usd_total), '0.00', $o->reference . '-C',
+                        'Withdrew ' . $this->usd($o->usd_amount) . ' from a card (fee ' . $this->usd($o->usd_fee) . ')', 'swychr');
+
+                    $o->forceFill($stamp + ['status' => CardOperation::COMPLETED, 'credit_transaction_id' => $credit->id, 'completed_at' => now()])->save();
+                });
+
+                $this->log($op->fresh(), 'card_review_resolved', "Admin {$admin->email} {$summary}");
+
+                return $op->fresh();
+            }
+
+            // Create or fund that DID happen at the provider.
+            $card = null;
+
+            if ($op->operation === CardOperation::CREATE) {
+                $providerCardId = trim((string) $providerCardId);
+
+                if ($providerCardId === '') {
+                    throw ValidationException::withMessages(['card_id' => ["Enter the card id from the provider's dashboard."]]);
+                }
+
+                if (VirtualCard::where('card_id', $providerCardId)->exists()) {
+                    throw ValidationException::withMessages(['card_id' => ['This card is already on SecureVest.']]);
+                }
+
+                $details = $this->swychr->getCardDetails($providerCardId);
+
+                if (!$details['success']) {
+                    throw ValidationException::withMessages(['card_id' => ['The provider does not know this card id. Check it and try again.']]);
+                }
+
+                $card = VirtualCard::create([
+                    'user_id' => $op->user_id,
+                    'card_id' => $providerCardId,
+                    'card_type' => $op->card_type,
+                    'masked_pan' => $details['masked_pan'],
+                    'expiry' => $details['expiry'],
+                    'currency' => $details['currency'] ?? 'USD',
+                    'balance' => $details['balance'] ?? $op->usd_amount,
+                    'balance_updated_at' => now(),
+                    'status' => VirtualCard::ACTIVE,
+                ]);
+            } elseif ($op->virtual_card_id) {
+                $existing = VirtualCard::find($op->virtual_card_id);
+                $details = $existing ? $this->swychr->getCardDetails($existing->card_id) : ['success' => false];
+
+                if ($existing && $details['success']) {
+                    $this->cards->rememberBalance($existing, $details['balance']);
+                }
+            }
+
+            $op->forceFill($stamp + [
+                'status' => CardOperation::COMPLETED,
+                'virtual_card_id' => $card?->id ?? $op->virtual_card_id,
+                'completed_at' => now(),
+            ])->save();
+
+            $this->log($op->fresh(), 'card_review_resolved', "Admin {$admin->email} {$summary}");
+
+            return $op->fresh();
+        });
+    }
+
+    // ═════════════════════════════════════════════════════════════════════
     // Settlement (listener and the cards:settle-operations job)
     // ═════════════════════════════════════════════════════════════════════
 

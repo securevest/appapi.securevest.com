@@ -24,6 +24,7 @@ class VirtualCard extends Model
             'balance' => 'decimal:2',
             'balance_updated_at' => 'datetime',
             'terminated_at' => 'datetime',
+            'frozen_by_admin_at' => 'datetime',
         ];
     }
 

@@ -14,7 +14,8 @@ use Symfony\Component\HttpFoundation\Response;
  *  - every admin request that changes something (POST, PUT, PATCH, DELETE),
  *    whatever the outcome (success, validation error, role denied), and
  *  - every read of personal or case data: customer searches and records,
- *    screening cases, AML alerts, card requests, and any export.
+ *    screening cases, AML alerts, card requests, cards and card operations,
+ *    and any export.
  *
  * Secrets in the request body are never stored.
  * A logging failure never breaks the admin's request; it is reported instead.
@@ -41,6 +42,7 @@ class LogAdminAction
         'api/admin/screening/users/*',
         'api/admin/aml/alerts/*',
         'api/admin/card-requests/*',
+        'api/admin/cards/*',
         'api/admin/*/export',
         'api/admin/*/*/export',
     ];

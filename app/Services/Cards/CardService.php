@@ -206,30 +206,41 @@ class CardService
         return $result['transactions'];
     }
 
-    public function freeze(VirtualCard $card, ?Request $request = null): VirtualCard
+    /** $byAdmin: frozen for suspected fraud; only an admin can unfreeze it then. */
+    public function freeze(VirtualCard $card, ?Request $request = null, bool $byAdmin = false): VirtualCard
     {
         if (!$card->isActive()) {
             throw ValidationException::withMessages(['card' => ['Only an active card can be frozen.']]);
         }
 
         if (!$this->swychr->freezeCard($card->card_id)) {
-            throw ValidationException::withMessages(['card' => ['We could not freeze your card. Please try again.']]);
+            throw ValidationException::withMessages(['card' => ['We could not freeze the card. Please try again.']]);
         }
 
-        return $this->setStatus($card, VirtualCard::FROZEN, 'card_frozen', 'Card frozen', $request);
+        if ($byAdmin) {
+            $card->forceFill(['frozen_by_admin_at' => now()])->save();
+        }
+
+        return $this->setStatus($card, VirtualCard::FROZEN, $byAdmin ? 'card_frozen_by_admin' : 'card_frozen', $byAdmin ? 'Card frozen by SecureVest' : 'Card frozen', $request);
     }
 
-    public function unfreeze(VirtualCard $card, ?Request $request = null): VirtualCard
+    public function unfreeze(VirtualCard $card, ?Request $request = null, bool $byAdmin = false): VirtualCard
     {
         if (!$card->isFrozen()) {
             throw ValidationException::withMessages(['card' => ['This card is not frozen.']]);
         }
 
-        if (!$this->swychr->unfreezeCard($card->card_id)) {
-            throw ValidationException::withMessages(['card' => ['We could not unfreeze your card. Please try again.']]);
+        if ($card->frozen_by_admin_at && !$byAdmin) {
+            throw ValidationException::withMessages(['card' => ['This card was frozen by SecureVest. Please contact support.']]);
         }
 
-        return $this->setStatus($card, VirtualCard::ACTIVE, 'card_unfrozen', 'Card unfrozen', $request);
+        if (!$this->swychr->unfreezeCard($card->card_id)) {
+            throw ValidationException::withMessages(['card' => ['We could not unfreeze the card. Please try again.']]);
+        }
+
+        $card->forceFill(['frozen_by_admin_at' => null])->save();
+
+        return $this->setStatus($card, VirtualCard::ACTIVE, $byAdmin ? 'card_unfrozen_by_admin' : 'card_unfrozen', $byAdmin ? 'Card unfrozen by SecureVest' : 'Card unfrozen', $request);
     }
 
     /** Closing is permanent, so the card must be empty first: money on a closed card is lost. */

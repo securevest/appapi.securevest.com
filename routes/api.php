@@ -6,6 +6,7 @@ use App\Http\Controllers\Admin\AdminAuditLogController;
 use App\Http\Controllers\Admin\AdminAuthController;
 use App\Http\Controllers\Admin\AdminBillProvidersController;
 use App\Http\Controllers\Admin\AdminCardRequestsController;
+use App\Http\Controllers\Admin\AdminCardsController;
 use App\Http\Controllers\Admin\AdminManagementController;
 use App\Http\Controllers\Admin\AdminMfaController;
 use App\Http\Controllers\Admin\AdminPasswordController;
@@ -159,7 +160,8 @@ Route::middleware('app.origin')->group(function () {
 //
 // Roles:
 //   super_admin  admin accounts and access; everything else
-//   finance      (CFO) savings rates, fees, transfer charges, dollar rates, referral amount, bill prices, reconciliation
+//   finance      (CFO) savings rates, fees, transfer charges, dollar rates, referral amount, bill prices,
+//                reconciliation, resolving card operations held for review
 //   compliance   (MLCO) sanctions screening, unlock/deactivate, risk overrides,
 //                AML alerts, security events, audit log and exports
 //   support      customer look-up, suspend, card requests
@@ -196,6 +198,13 @@ Route::prefix('admin')->group(function () {
         Route::get('users/{user}/activity-logs', [AdminUserController::class, 'activityLogs']);
         Route::post('users/{user}/suspend', [AdminUserController::class, 'suspend']);
 
+        // Cards: every admin role can view and freeze for suspected fraud.
+        Route::get('cards/summary', [AdminCardsController::class, 'summary']);
+        Route::get('cards/operations', [AdminCardsController::class, 'operations']);
+        Route::get('cards/operations/{cardOperation}', [AdminCardsController::class, 'operation'])->whereNumber('cardOperation');
+        Route::get('cards/list', [AdminCardsController::class, 'cards']);
+        Route::post('cards/{virtualCard}/freeze', [AdminCardsController::class, 'freeze'])->whereNumber('virtualCard');
+
         // Compliance (MLCO) and super admin.
         Route::middleware('admin.role:super_admin,compliance')->group(function () {
             Route::get('screening/summary', [AdminScreeningController::class, 'summary']);
@@ -219,12 +228,16 @@ Route::prefix('admin')->group(function () {
             Route::get('security-events', [AdminSecurityEventsController::class, 'index']);
             Route::post('security-events/{securityEvent}/reviewed', [AdminSecurityEventsController::class, 'markReviewed']);
 
+            Route::post('cards/{virtualCard}/unfreeze', [AdminCardsController::class, 'unfreeze'])->whereNumber('virtualCard');
+
             Route::get('audit-logs', [AdminAuditLogController::class, 'index']);
             Route::get('audit-logs/export', [AdminAuditLogController::class, 'export']);
         });
 
         // Finance (CFO) and super admin: money settings.
         Route::middleware('admin.role:super_admin,finance')->group(function () {
+            Route::post('cards/operations/{cardOperation}/resolve', [AdminCardsController::class, 'resolve'])->whereNumber('cardOperation');
+
             Route::get('settings', [AdminSettingsController::class, 'index']);
             Route::put('settings/{group}/{key}', [AdminSettingsController::class, 'update'])
                 ->whereIn('group', SettingRules::GROUPS);
