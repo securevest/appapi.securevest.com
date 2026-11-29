@@ -8,7 +8,7 @@ use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 
 /**
- * Empties every table except reference data, for a clean start before launch.
+ * Empties every table except reference data, ss for a clean start before launch.
  *
  *   php artisan app:wipe-customer-data
  *       dry run: shows what would be emptied and what is kept
