@@ -26,7 +26,13 @@ class Admin extends Authenticatable
 {
     use HasApiTokens, Notifiable;
 
-    public const ROLES = ['super_admin', 'support', 'compliance'];
+    /**
+     * super_admin  admin accounts and access; everything else
+     * finance      savings, rates, fees, referral amount, bill prices, reconciliation (CFO)
+     * compliance   AML alerts, risk, screening, audit log (MLCO)
+     * support      customer look-up, suspend for fraud, card requests
+     */
+    public const ROLES = ['super_admin', 'finance', 'compliance', 'support'];
 
     protected $fillable = ['name', 'email', 'password', 'role'];
 
@@ -44,8 +50,7 @@ class Admin extends Authenticatable
 
     /**
      * Emails are always stored lowercase, however they are entered
-     * (API, seeder, tinker), so sign-in, which looks up the lowercase
-     * email, always finds the account.
+     * (API, console, tinker), so sign-in always finds the account.
      */
     protected function email(): Attribute
     {

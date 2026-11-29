@@ -134,11 +134,13 @@ Route::middleware('app.origin')->group(function () {
 // ADMIN
 //
 // Roles:
-//   super_admin  everything
-//   compliance   (MLCO) users, unlock/deactivate, risk overrides, AML alerts,
+//   super_admin  admin accounts and access; everything else
+//   finance      (CFO) savings, rates, fees, referral amount, bill prices, reconciliation
+//   compliance   (MLCO) unlock/deactivate, risk overrides, AML alerts,
 //                security events, audit log and exports
-//   support      users, suspend, card requests
+//   support      customer look-up, suspend, card requests
 //
+// Every role can view customers and suspend for fraud.
 // admin.audit records every change, every view of customer or case data,
 // and every export.
 Route::prefix('admin')->group(function () {
@@ -177,21 +179,16 @@ Route::prefix('admin')->group(function () {
             Route::get('audit-logs/export', [AdminAuditLogController::class, 'export']);
         });
 
-        // Card operations.
-        Route::middleware('admin.role:super_admin,support')->group(function () {
-            Route::get('card-requests', [AdminCardRequestsController::class, 'index']);
-            Route::get('card-requests/{cardRequest}', [AdminCardRequestsController::class, 'show']);
-            Route::post('card-requests/{cardRequest}/fulfill', [AdminCardRequestsController::class, 'fulfill']);
-            Route::post('card-requests/{cardRequest}/reject', [AdminCardRequestsController::class, 'reject']);
-        });
-
-        Route::middleware('is.super_admin')->group(function () {
-            Route::get('admins', [AdminManagementController::class, 'index']);
-            Route::post('admins', [AdminManagementController::class, 'store']);
-            Route::post('admins/{admin}/deactivate', [AdminManagementController::class, 'deactivate']);
-
+        // Finance (CFO) and super admin: money settings.
+        Route::middleware('admin.role:super_admin,finance')->group(function () {
             Route::get('savings-settings', [AdminSavingsSettingsController::class, 'index']);
             Route::put('savings-settings/{key}', [AdminSavingsSettingsController::class, 'update']);
+
+            Route::get('card-settings', [AdminCardSettingsController::class, 'index']);
+            Route::put('card-settings/{key}', [AdminCardSettingsController::class, 'update']);
+
+            Route::get('referral-settings', [AdminReferralSettingsController::class, 'index']);
+            Route::put('referral-settings/{key}', [AdminReferralSettingsController::class, 'update']);
 
             Route::get('bill-providers', [AdminBillProvidersController::class, 'index']);
             Route::post('bill-providers', [AdminBillProvidersController::class, 'store']);
@@ -200,12 +197,21 @@ Route::prefix('admin')->group(function () {
             Route::post('bill-providers/{provider}/plans', [AdminBillProvidersController::class, 'storePlan']);
             Route::put('bill-plans/{plan}', [AdminBillProvidersController::class, 'updatePlan']);
             Route::delete('bill-plans/{plan}', [AdminBillProvidersController::class, 'destroyPlan']);
+        });
 
-            Route::get('card-settings', [AdminCardSettingsController::class, 'index']);
-            Route::put('card-settings/{key}', [AdminCardSettingsController::class, 'update']);
+        // Card operations.
+        Route::middleware('admin.role:super_admin,support')->group(function () {
+            Route::get('card-requests', [AdminCardRequestsController::class, 'index']);
+            Route::get('card-requests/{cardRequest}', [AdminCardRequestsController::class, 'show']);
+            Route::post('card-requests/{cardRequest}/fulfill', [AdminCardRequestsController::class, 'fulfill']);
+            Route::post('card-requests/{cardRequest}/reject', [AdminCardRequestsController::class, 'reject']);
+        });
 
-            Route::get('referral-settings', [AdminReferralSettingsController::class, 'index']);
-            Route::put('referral-settings/{key}', [AdminReferralSettingsController::class, 'update']);
+        // Super admin only: who has access.
+        Route::middleware('is.super_admin')->group(function () {
+            Route::get('admins', [AdminManagementController::class, 'index']);
+            Route::post('admins', [AdminManagementController::class, 'store']);
+            Route::post('admins/{admin}/deactivate', [AdminManagementController::class, 'deactivate']);
         });
     });
 });
