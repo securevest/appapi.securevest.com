@@ -18,7 +18,6 @@ use App\Http\Controllers\Auth\OtpController;
 use App\Http\Controllers\Auth\PasswordResetController;
 use App\Http\Controllers\Auth\PinController;
 use App\Http\Controllers\BillsController;
-use App\Http\Controllers\CardsController;
 use App\Http\Controllers\CurrencyConversionController;
 use App\Http\Controllers\DevToolsController;
 use App\Http\Controllers\KycController;
@@ -26,6 +25,7 @@ use App\Http\Controllers\ReferralController;
 use App\Http\Controllers\SavingsController;
 use App\Http\Controllers\TransactionController;
 use App\Http\Controllers\TransferController;
+use App\Http\Controllers\VirtualCardController;
 use App\Http\Controllers\Webhooks\VfdWebhookController;
 use App\Http\Middleware\EnsureScreeningCleared;
 use App\Support\SettingRules;
@@ -124,10 +124,18 @@ Route::middleware('app.origin')->group(function () {
         Route::get('bills/catalog', [BillsController::class, 'catalog']);
         Route::get('bills/beneficiaries', [BillsController::class, 'beneficiaries']);
         Route::get('savings', [SavingsController::class, 'index']);
-        Route::get('cards', [CardsController::class, 'index']);
-        Route::get('cards/settings', [CardsController::class, 'settings']);
-        Route::get('cards/{cardRequest}/transaction', [CardsController::class, 'transaction']);
+        Route::get('cards', [VirtualCardController::class, 'index']);
+        Route::get('cards/{card}/transactions', [VirtualCardController::class, 'transactions'])->whereNumber('card')->middleware('throttle:lookups');
         Route::get('referrals', [ReferralController::class, 'show']);
+
+        // USD virtual cards: profile and card controls (no money moves here).
+        Route::middleware([EnsureScreeningCleared::class, 'throttle:pin'])->group(function () {
+            Route::post('cards/profile', [VirtualCardController::class, 'profile'])->middleware('throttle:kyc');
+            Route::post('cards/{card}/reveal', [VirtualCardController::class, 'reveal'])->whereNumber('card');
+            Route::post('cards/{card}/freeze', [VirtualCardController::class, 'freeze'])->whereNumber('card');
+            Route::post('cards/{card}/unfreeze', [VirtualCardController::class, 'unfreeze'])->whereNumber('card');
+            Route::post('cards/{card}/terminate', [VirtualCardController::class, 'terminate'])->whereNumber('card');
+        });
 
         // Money movement: Tier 1 KYC + sanctions screening cleared, ledger check,
         // idempotency, per-user limit.
@@ -138,9 +146,10 @@ Route::middleware('app.origin')->group(function () {
             Route::post('savings/{plan}/withdraw', [SavingsController::class, 'withdraw']);
             Route::post('savings/{plan}/topup', [SavingsController::class, 'topUp']);
             Route::post('bills/pay', [BillsController::class, 'pay']);
-            Route::post('cards/request', [CardsController::class, 'store']);
-            Route::post('cards/{cardRequest}/topup', [CardsController::class, 'topUp']);
             Route::post('fx/convert', [CurrencyConversionController::class, 'convert']);
+            Route::post('cards', [VirtualCardController::class, 'create']);
+            Route::post('cards/{card}/fund', [VirtualCardController::class, 'fund'])->whereNumber('card');
+            Route::post('cards/{card}/withdraw', [VirtualCardController::class, 'withdraw'])->whereNumber('card');
         });
     });
 });

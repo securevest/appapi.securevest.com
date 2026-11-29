@@ -42,10 +42,11 @@ final class SettingRules
                 'max_rate_age_hours' => self::rule('Pause conversions when rates are older than', "If either rate hasn't been changed for this long, conversions stop until finance sets the day's rates.", 'hours', 1, 168, true),
             ],
             'cards' => [
-                'virtual_ngn_fee' => self::rule('Virtual NGN card fee', 'Issuance fee for a virtual Naira (Verve) card.', 'naira', 0, 10000),
-                'physical_ngn_fee' => self::rule('Physical NGN card fee', 'Issuance fee for a physical Naira (Verve) card.', 'naira', 0, 20000),
-                'virtual_usd_fee' => self::rule('Virtual USD card fee', 'Issuance fee for a virtual Dollar (Visa) card.', 'usd', 0, 100),
-                'usd_ngn_rate' => self::rule('Dollar rate for card top-ups', 'Naira charged per 1 US dollar when topping up a USD card.', 'naira_per_usd', 100, 10000),
+                'card_creation_fee_usd' => self::rule('Card creation fee', 'Charged once when a customer creates a USD virtual card.', 'usd', 0, 50),
+                'card_min_funding_usd' => self::rule('Minimum first funding', 'The smallest amount a new card can be created with.', 'usd', 1, 100),
+                'card_max_funding_usd' => self::rule('Maximum per funding', 'The most a customer can add to a card at once.', 'usd', 10, 10000),
+                'card_funding_fee_percent' => self::rule('Funding fee', 'Charged on each amount added to a card.', 'percent', 0, 10),
+                'card_withdrawal_fee_percent' => self::rule('Withdrawal fee', 'Charged on each amount taken out of a card back to the dollar wallet.', 'percent', 0, 10),
             ],
             'referrals' => [
                 'referral_reward_amount' => self::rule('Referral reward', 'Paid to the referrer when the person they referred completes identity verification.', 'naira', 0, 10000),

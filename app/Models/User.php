@@ -57,6 +57,15 @@ use Laravel\Sanctum\HasApiTokens;
  * @property int|null $risk_override_by
  * @property \Illuminate\Support\Carbon|null $risk_override_at
  * @property-read string|null $effective_risk_level
+ * @property string|null $card_holder_id
+ * @property \Illuminate\Support\Carbon|null $card_holder_created_at
+ * @property string|null $card_id_type
+ * @property string|null $card_id_number
+ * @property \Illuminate\Support\Carbon|null $card_id_expiry
+ * @property string|null $card_id_image_path
+ * @property string|null $card_selfie_path
+ * @property array|null $card_billing_address
+ * @property \Illuminate\Support\Carbon|null $card_kyc_uploaded_at
  * @property string|null $device_token
  * @property \Illuminate\Support\Carbon|null $last_login_at
  * @property string|null $remember_token
@@ -101,7 +110,8 @@ class User extends Authenticatable
      * Never sent to the app in any JSON response.
      *
      * Secrets (password, PIN, NIN, BVN and their hashes, OTP), internal
-     * bookkeeping fields, and AML risk fields. Fixes finding API-06.
+     * bookkeeping fields, card KYC documents, and AML risk fields.
+     * Fixes finding API-06.
      */
     protected $hidden = [
         // Secrets
@@ -121,6 +131,13 @@ class User extends Authenticatable
         'device_token',
         'referred_by',
         'deleted_at',
+
+        // Card issuer profile and documents
+        'card_holder_id',
+        'card_id_number',
+        'card_id_image_path',
+        'card_selfie_path',
+        'card_billing_address',
 
         // AML (admin only)
         'risk_score',
@@ -154,6 +171,11 @@ class User extends Authenticatable
             'risk_factors' => 'array',
             'risk_assessed_at' => 'datetime',
             'risk_override_at' => 'datetime',
+            'card_holder_created_at' => 'datetime',
+            'card_id_number' => 'encrypted',
+            'card_id_expiry' => 'date',
+            'card_billing_address' => 'array',
+            'card_kyc_uploaded_at' => 'datetime',
         ];
     }
 
@@ -206,6 +228,11 @@ class User extends Authenticatable
     public function virtualAccounts()
     {
         return $this->hasMany(VirtualAccount::class);
+    }
+
+    public function virtualCards()
+    {
+        return $this->hasMany(VirtualCard::class);
     }
 
     public function savingsPlans()
