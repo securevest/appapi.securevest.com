@@ -17,6 +17,11 @@ use Laravel\Sanctum\HasApiTokens;
  * @property bool $is_active
  * @property bool $must_change_password
  * @property \Illuminate\Support\Carbon|null $password_changed_at
+ * @property string|null $totp_secret
+ * @property \Illuminate\Support\Carbon|null $totp_enabled_at
+ * @property int|null $totp_last_used_step
+ * @property array|null $totp_backup_codes
+ * @property-read bool $mfa_enabled
  * @property \Illuminate\Support\Carbon|null $email_verified_at
  * @property string|null $remember_token
  * @property \Illuminate\Support\Carbon|null $created_at
@@ -38,7 +43,15 @@ class Admin extends Authenticatable
 
     protected $fillable = ['name', 'email', 'password', 'role'];
 
-    protected $hidden = ['password', 'remember_token'];
+    protected $hidden = [
+        'password',
+        'remember_token',
+        'totp_secret',
+        'totp_last_used_step',
+        'totp_backup_codes',
+    ];
+
+    protected $appends = ['mfa_enabled'];
 
     protected function casts(): array
     {
@@ -49,6 +62,10 @@ class Admin extends Authenticatable
             'password' => 'hashed',
             'is_active' => 'boolean',
             'must_change_password' => 'boolean',
+            'totp_secret' => 'encrypted',
+            'totp_enabled_at' => 'datetime',
+            'totp_last_used_step' => 'integer',
+            'totp_backup_codes' => 'array',
         ];
     }
 
@@ -61,6 +78,11 @@ class Admin extends Authenticatable
         return Attribute::make(
             set: fn (?string $value) => $value === null ? null : strtolower(trim($value)),
         );
+    }
+
+    protected function mfaEnabled(): Attribute
+    {
+        return Attribute::make(get: fn () => $this->totp_enabled_at !== null);
     }
 
     public function isSuperAdmin(): bool

@@ -8,6 +8,7 @@ use App\Http\Controllers\Admin\AdminBillProvidersController;
 use App\Http\Controllers\Admin\AdminCardRequestsController;
 use App\Http\Controllers\Admin\AdminCardSettingsController;
 use App\Http\Controllers\Admin\AdminManagementController;
+use App\Http\Controllers\Admin\AdminMfaController;
 use App\Http\Controllers\Admin\AdminPasswordController;
 use App\Http\Controllers\Admin\AdminReferralSettingsController;
 use App\Http\Controllers\Admin\AdminSavingsSettingsController;
@@ -141,25 +142,31 @@ Route::middleware('app.origin')->group(function () {
 //                security events, audit log and exports
 //   support      customer look-up, suspend, card requests
 //
-// Every role can view customers, suspend for fraud and change its own password.
+// Every admin signs in with password + authenticator app.
+// Every role can view customers, suspend for fraud and manage its own password and MFA.
 // admin.audit records every change, every view of customer or case data,
 // and every export.
 Route::prefix('admin')->group(function () {
-    // Two-step admin sign-in: password -> emailed code (AUTH-07).
-    Route::post('login', [AdminAuthController::class, 'login'])->middleware('throttle:admin-login');
-    Route::post('login/verify', [AdminAuthController::class, 'verifyLogin'])->middleware('throttle:admin-login');
+    // Sign-in: password -> authenticator code (or email code + authenticator setup the first time).
+    Route::middleware('throttle:admin-login')->group(function () {
+        Route::post('login', [AdminAuthController::class, 'login']);
+        Route::post('login/verify', [AdminAuthController::class, 'verifyLogin']);
+        Route::post('login/totp-setup', [AdminAuthController::class, 'setupTotp']);
 
-    // Forgot password (not signed in).
-    Route::post('password/forgot', [AdminPasswordController::class, 'forgot'])->middleware('throttle:admin-login');
-    Route::post('password/reset', [AdminPasswordController::class, 'reset'])->middleware('throttle:admin-login');
+        // Forgot password (not signed in).
+        Route::post('password/forgot', [AdminPasswordController::class, 'forgot']);
+        Route::post('password/reset', [AdminPasswordController::class, 'reset']);
+    });
 
     Route::middleware(['auth:sanctum', 'is.admin', 'admin.audit', 'throttle:api-user'])->group(function () {
         Route::post('logout', [AdminAuthController::class, 'logout']);
         Route::get('me', [AdminAuthController::class, 'me']);
 
-        // Change own password (every role).
+        // Own password and MFA (every role).
         Route::post('password/change/request', [AdminPasswordController::class, 'requestChange']);
         Route::post('password/change', [AdminPasswordController::class, 'change']);
+        Route::get('mfa/status', [AdminMfaController::class, 'status']);
+        Route::post('mfa/backup-codes', [AdminMfaController::class, 'regenerateBackupCodes']);
 
         // Users: every admin role can view and suspend.
         Route::get('users', [AdminUserController::class, 'index']);
@@ -222,6 +229,7 @@ Route::prefix('admin')->group(function () {
             Route::post('admins', [AdminManagementController::class, 'store']);
             Route::post('admins/{admin}/deactivate', [AdminManagementController::class, 'deactivate']);
             Route::post('admins/{admin}/force-password-reset', [AdminPasswordController::class, 'forceReset']);
+            Route::post('admins/{admin}/reset-mfa', [AdminMfaController::class, 'reset']);
         });
     });
 });
