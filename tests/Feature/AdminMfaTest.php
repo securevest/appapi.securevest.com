@@ -113,7 +113,7 @@ class AdminMfaTest extends TestCase
         $super = $this->admin('super_admin', 'super@test.com');
 
         Sanctum::actingAs($super);
-        $this->postJson("/api/admin/admins/{$admin->id}/reset-mfa")->assertOk();
+        $this->postJson("/api/admin/admins/{$admin->id}/reset-mfa", ["reason" => "Lost their phone"])->assertOk();
 
         $admin->refresh();
         $this->assertNull($admin->totp_enabled_at);

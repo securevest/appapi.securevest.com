@@ -24,3 +24,5 @@ Schedule::command('vfd:settle-pending')->everyFiveMinutes()->withoutOverlapping(
 Schedule::command('vfd:process-inward-credits')->everyFiveMinutes()->withoutOverlapping();
 
 Schedule::command('transfers:sweep-fees')->everyFiveMinutes()->withoutOverlapping();
+
+Schedule::command('fx:settle-conversions')->everyFiveMinutes()->withoutOverlapping();

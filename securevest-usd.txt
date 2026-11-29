@@ -1,0 +1,992 @@
+app/Models/Transaction.php:25: * @property numeric $usd_balance_before
+app/Models/Transaction.php:26: * @property numeric $usd_balance_after
+app/Models/Transaction.php:95:    'ngn_balance_before', 'ngn_balance_after', 'usd_balance_before', 'usd_balance_after',
+app/Models/Transaction.php:109:            'usd_balance_before' => 'decimal:2',
+app/Models/Transaction.php:110:            'usd_balance_after' => 'decimal:2',
+app/Models/User.php:40: * @property numeric $usd_balance
+app/Models/User.php:153:            'usd_balance' => 'decimal:2',
+app/Http/Middleware/CheckBalanceIntegrity.php:23:        if ($user->ngn_balance < 0 || $user->usd_balance < 0) {
+app/Http/Middleware/CheckBalanceIntegrity.php:26:                "Negative balance detected — NGN: {$user->ngn_balance}, USD: {$user->usd_balance}",
+app/Http/Middleware/CheckBalanceIntegrity.php:33:        $this->assertReconciles($request, $user, 'USD', 'usd_balance');
+app/Http/Controllers/CardsController.php:74:                'usd_balance_before' => $lockedUser->usd_balance,
+app/Http/Controllers/CardsController.php:75:                'usd_balance_after' => $lockedUser->usd_balance,
+app/Http/Controllers/CardsController.php:179:                'usd_balance_before' => $lockedUser->usd_balance,
+app/Http/Controllers/CardsController.php:180:                'usd_balance_after' => $lockedUser->usd_balance,
+app/Http/Controllers/DevToolsController.php:31:        $balanceField = $currency === 'NGN' ? 'ngn_balance' : 'usd_balance';
+app/Http/Controllers/DevToolsController.php:56:                'usd_balance_before' => $currency === 'USD' ? $balanceBefore : $user->usd_balance,
+app/Http/Controllers/DevToolsController.php:57:                'usd_balance_after' => $currency === 'USD' ? $balanceAfter : $user->usd_balance,
+app/Http/Controllers/Admin/AdminCardRequestsController.php:130:                    'usd_balance_before' => $user->usd_balance,
+app/Http/Controllers/Admin/AdminCardRequestsController.php:131:                    'usd_balance_after' => $user->usd_balance,
+app/Http/Controllers/BillsController.php:75:                'usd_balance_before' => $lockedUser->usd_balance,
+app/Http/Controllers/BillsController.php:76:                'usd_balance_after' => $lockedUser->usd_balance,
+app/Http/Controllers/BillsController.php:191:                'usd_balance_before' => $lockedUser->usd_balance,
+app/Http/Controllers/BillsController.php:192:                'usd_balance_after' => $lockedUser->usd_balance,
+app/Http/Controllers/KycController.php:424:        return $name ? mb_convert_case(trim($name), MB_CASE_TITLE) : null;
+app/Services/TransferService.php:289:                    'usd_balance_before' => $recipient->usd_balance,
+app/Services/TransferService.php:290:                    'usd_balance_after' => $recipient->usd_balance,
+app/Services/TransferService.php:350:                'usd_balance_before' => $sender->usd_balance,
+app/Services/TransferService.php:351:                'usd_balance_after' => $sender->usd_balance,
+app/Services/TransferService.php:484:            'usd_balance_before' => $locked->usd_balance,
+app/Services/TransferService.php:485:            'usd_balance_after' => $locked->usd_balance,
+app/Services/ReferralRewardService.php:85:                'usd_balance_before' => $lockedReferrer->usd_balance,
+app/Services/ReferralRewardService.php:86:                'usd_balance_after' => $lockedReferrer->usd_balance,
+app/Services/SavingsLedger.php:47:            'usd_balance_before' => $user->usd_balance,
+app/Services/SavingsLedger.php:48:            'usd_balance_after' => $user->usd_balance,
+app/Services/Vfd/VfdInwardCreditProcessor.php:122:                'usd_balance_before' => $user->usd_balance,
+app/Services/Vfd/VfdInwardCreditProcessor.php:123:                'usd_balance_after' => $user->usd_balance,
+app/Services/TransactionHashService.php:24:            $transaction->usd_balance_after,
+app/Console/Commands/ResolvePendingBillPayments.php:116:                'usd_balance_before' => $user->usd_balance,
+app/Console/Commands/ResolvePendingBillPayments.php:117:                'usd_balance_after' => $user->usd_balance,
+database/migrations/0001_01_01_000000_create_users_table.php:45:            $table->decimal('usd_balance', 15, 2)->default(0);
+database/migrations/2026_07_11_114416_create_transactions_table.php:34:            $table->decimal('usd_balance_before', 15, 2);
+database/migrations/2026_07_11_114416_create_transactions_table.php:35:            $table->decimal('usd_balance_after', 15, 2);
+===== app/Http/Controllers/KycController.php
+<?php
+
+namespace App\Http\Controllers;
+
+use App\Http\Requests\Kyc\VerifyBvnRequest;
+use App\Http\Requests\Kyc\VerifySelfieRequest;
+use App\Models\KycVerification;
+use App\Models\User;
+use App\Models\VirtualAccount;
+use App\Services\ActivityLogger;
+use App\Services\CustomerRiskScoringService;
+use App\Services\ReferralRewardService;
+use App\Services\Vfd\VfdClient;
+use App\Support\IdentityMatch;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\Crypt;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Log;
+use Illuminate\Validation\ValidationException;
+
+/**
+ * KYC against VFD Microfinance Bank.
+ *
+ *   Tier 1  POST kyc/verify-bvn     BVN + date of birth + name -> VFD BVN lookup
+ *           POST kyc/verify-selfie  liveness -> face match vs BVN photo -> VFD account opened
+ *   Tier 2  NIN                     (next piece)
+ *   Tier 3  address + proof         (next piece)
+ *
+ *   GET kyc/status                  where the customer is, and what's next
+ *
+ * Every check is recorded in kyc_verifications. Selfies are never stored.
+ * The full BVN is never logged and is encrypted even in the cache.
+ */
+class KycController extends Controller
+{
+    public function __construct(
+        private VfdClient $vfd,
+        private ReferralRewardService $referrals,
+        private CustomerRiskScoringService $risk,
+    ) {}
+
+    // ─────────────────────────────────────────────────────────────────────
+    // Status
+    // ─────────────────────────────────────────────────────────────────────
+    public function status(Request $request)
+    {
+        $user = $request->user();
+        $bvnPending = !$user->bvn_verified_at && is_array(Cache::get($this->bvnKey($user->id)));
+
+        $nextStep = match (true) {
+            !$user->bvn_verified_at => $bvnPending ? 'selfie' : 'bvn',
+            !$user->nin_verified_at => 'nin',
+            !$user->address_verified_at => 'address',
+            default => 'complete',
+        };
+
+        return response()->json([
+            'tier' => (int) $user->tier,
+            'next_step' => $nextStep,
+            'bvn_verified' => (bool) $user->bvn_verified_at,
+            'nin_verified' => (bool) $user->nin_verified_at,
+            'address_verified' => (bool) $user->address_verified_at,
+            'account' => $user->vfd_account_number ? [
+                'bank_name' => config('kyc.vfd_bank_name'),
+                'account_number' => $user->vfd_account_number,
+                'account_name' => $user->vfd_account_name,
+            ] : null,
+            'daily_limit' => (int) (config('kyc.daily_limits')[(int) $user->tier] ?? 0),
+            'verification_available' => $this->available(),
+        ]);
+    }
+
+    // ─────────────────────────────────────────────────────────────────────
+    // Tier 1, step 1: BVN
+    // ─────────────────────────────────────────────────────────────────────
+    public function verifyBvn(VerifyBvnRequest $request)
+    {
+        $this->ensureAvailable();
+
+        $user = $request->user();
+        $data = $request->validated();
+
+        if ($user->bvn_verified_at) {
+            throw ValidationException::withMessages(['bvn' => ['Your BVN is already verified.']]);
+        }
+
+        // One BVN, one SecureVest customer.
+        $bvnHash = IdentityMatch::hash($data['bvn']);
+
+        if (User::where('bvn_hash', $bvnHash)->where('id', '!=', $user->id)->exists()) {
+            $this->record($request, $user, 'bvn_lookup', 'failed', null, null, 'BVN already linked to another account');
+
+            throw ValidationException::withMessages([
+                'bvn' => ['This BVN is already linked to another SecureVest account. Please contact support if this is wrong.'],
+            ]);
+        }
+
+        $lookup = $this->vfd->getClientByBvn($data['bvn']);
+
+        if (!$lookup['success']) {
+            $unreachable = empty($lookup['code']);
+            $this->record($request, $user, 'bvn_lookup', $unreachable ? 'error' : 'failed', $lookup['code'] ?? null, null, $lookup['message'] ?? null);
+
+            if ($unreachable) {
+                abort(503, 'We could not check your BVN right now. Please try again in a few minutes.');
+            }
+
+            throw ValidationException::withMessages([
+                'bvn' => ['We could not verify this BVN. Please check the number and try again.'],
+            ]);
+        }
+
+        // Date of birth must match exactly.
+        $recordDob = IdentityMatch::parseDate($lookup['date_of_birth']);
+
+        if (!$recordDob || $recordDob !== $data['date_of_birth']) {
+            $this->record($request, $user, 'bvn_lookup', 'failed', '00', null, 'Date of birth does not match BVN record');
+
+            throw ValidationException::withMessages([
+                'date_of_birth' => ['This date of birth does not match your BVN record.'],
+            ]);
+        }
+
+        // Name must match the BVN record closely.
+        $nameScore = IdentityMatch::nameScore(
+            $data['first_name'], $data['last_name'],
+            $lookup['first_name'], $lookup['middle_name'], $lookup['last_name'],
+        );
+
+        if ($nameScore < (float) config('kyc.name_match_threshold')) {
+            $this->record($request, $user, 'bvn_lookup', 'failed', '00', $nameScore, 'Name does not match BVN record');
+
+            throw ValidationException::withMessages([
+                'first_name' => ['The name you entered does not match your BVN record. Enter it exactly as it appears on your BVN.'],
+            ]);
+        }
+
+        // Hold the confirmed identity for the selfie step. The BVN is
+        // encrypted even here, so it never sits in plain text in Redis.
+        Cache::put($this->bvnKey($user->id), [
+            'bvn' => Crypt::encryptString($data['bvn']),
+            'bvn_hash' => $bvnHash,
+            'first_name' => $lookup['first_name'],
+            'middle_name' => $lookup['middle_name'],
+            'last_name' => $lookup['last_name'],
+            'date_of_birth' => $recordDob,
+            'gender' => $lookup['gender'],
+            'name_score' => $nameScore,
+        ], now()->addMinutes((int) config('kyc.pending_minutes')));
+
+        Cache::forget($this->faceKey($user->id));
+
+        $this->record($request, $user, 'bvn_lookup', 'passed', '00', $nameScore, 'BVN, date of birth and name matched');
+
+        ActivityLogger::log(
+            userId: $user->id,
+            action: 'kyc_bvn_confirmed',
+            description: 'BVN confirmed with VFD (name and date of birth matched)',
+            request: $request,
+        );
+
+        return response()->json([
+            'message' => 'BVN confirmed. Now take a selfie to finish.',
+            'next_step' => 'selfie',
+            'first_name' => $lookup['first_name'],
+            'last_name' => $lookup['last_name'],
+            'expires_in' => (int) config('kyc.pending_minutes') * 60,
+        ]);
+    }
+
+    // ─────────────────────────────────────────────────────────────────────
+    // Tier 1, step 2: selfie -> liveness -> face match -> VFD account
+    // ─────────────────────────────────────────────────────────────────────
+    public function verifySelfie(VerifySelfieRequest $request)
+    {
+        $this->ensureAvailable();
+
+        $user = $request->user();
+
+        if ($user->bvn_verified_at) {
+            throw ValidationException::withMessages(['selfie' => ['Your identity is already verified.']]);
+        }
+
+        $pending = Cache::get($this->bvnKey($user->id));
+
+        if (!is_array($pending)) {
+            throw ValidationException::withMessages([
+                'selfie' => ['Your BVN step has expired. Please enter your BVN again.'],
+            ]);
+        }
+
+        $lock = Cache::lock('kyc:' . $user->id, 180);
+
+        if (!$lock->get()) {
+            abort(429, 'Your verification is already being processed. Please wait.');
+        }
+
+        try {
+            $bvn = Crypt::decryptString($pending['bvn']);
+            $face = Cache::get($this->faceKey($user->id));
+
+            // ── Liveness and face match (skipped on a retry after they passed) ──
+            if (!is_array($face)) {
+                $attemptsKey = 'kyc_selfie_attempts:' . $user->id;
+                $attempts = (int) Cache::get($attemptsKey, 0);
+
+                if ($attempts >= (int) config('kyc.selfie_attempts_per_hour')) {
+                    throw ValidationException::withMessages([
+                        'selfie' => ['Too many attempts. Please try again in an hour.'],
+                    ]);
+                }
+
+                Cache::put($attemptsKey, $attempts + 1, now()->addHour());
+
+                $image = $request->imageBase64();
+
+                $liveness = $this->vfd->checkLiveness($image);
+
+                if (!$liveness['success']) {
+                    $this->record($request, $user, 'liveness', 'error', $liveness['code'] ?? null, null, $liveness['message'] ?? null);
+
+                    // A VFD code means VFD read the image and refused it (usually quality).
+                    if (!empty($liveness['code'])) {
+                        throw ValidationException::withMessages([
+                            'selfie' => ['We could not use this photo. Retake it facing the camera in good, even light, with your whole face in the frame.'],
+                        ]);
+                    }
+
+                    abort(503, 'We could not check your selfie right now. Please try again in a few minutes.');
+                }
+
+                if ($liveness['probability'] <= (float) config('kyc.liveness_threshold')) {
+                    $this->record($request, $user, 'liveness', 'failed', '00', $liveness['probability'], 'Not confirmed as a live photo', [
+                        'quality' => $liveness['quality'],
+                    ]);
+
+                    throw ValidationException::withMessages([
+                        'selfie' => ['We could not confirm this is a live photo. Retake the selfie yourself, facing the camera in good, even light, without sunglasses.'],
+                    ]);
+                }
+
+                $this->record($request, $user, 'liveness', 'passed', '00', $liveness['probability'], null, ['quality' => $liveness['quality']]);
+
+                $match = $this->vfd->matchImage($image, $bvn);
+
+                if (!$match['success']) {
+                    $this->record($request, $user, 'face_match', 'error', $match['code'] ?? null, null, $match['message'] ?? null);
+                    abort(503, 'We could not check your selfie right now. Please try again in a few minutes.');
+                }
+
+                if (!$match['is_match']) {
+                    $this->record($request, $user, 'face_match', 'failed', '00', $match['similarity_score'], 'Selfie does not match BVN photo');
+
+                    throw ValidationException::withMessages([
+                        'selfie' => ['Your selfie does not match the photo on your BVN. Retake it in good light, looking straight at the camera.'],
+                    ]);
+                }
+
+                $this->record($request, $user, 'face_match', 'passed', '00', $match['similarity_score']);
+
+                $face = ['liveness' => $liveness['probability'], 'similarity' => $match['similarity_score']];
+                Cache::put($this->faceKey($user->id), $face, now()->addMinutes((int) config('kyc.pending_minutes')));
+            }
+
+            // ── Open the VFD account ──────────────────────────────────────
+            $account = $this->vfd->createIndividualAccount($bvn, $pending['date_of_birth']);
+
+            if (!$account['success']) {
+                $this->record($request, $user, 'account_creation', empty($account['code']) ? 'error' : 'failed', $account['code'] ?? null, null, $account['message'] ?? null);
+
+                Log::error('KYC: identity verified but VFD account creation failed', [
+                    'user_id' => $user->id,
+                    'code' => $account['code'] ?? null,
+                    'message' => $account['message'] ?? null,
+                ]);
+
+                return response()->json([
+                    'message' => 'Your identity is confirmed, but we could not open your account yet. Please tap Try again.',
+                    'retry' => true,
+                ], 502);
+            }
+
+            DB::transaction(function () use ($user, $pending, $bvn, $account) {
+                $locked = User::whereKey($user->id)->lockForUpdate()->firstOrFail();
+
+                $locked->forceFill([
+                    'first_name' => $this->properCase($pending['first_name']) ?: $locked->first_name,
+                    'last_name' => $this->properCase($pending['last_name']) ?: $locked->last_name,
+                    'date_of_birth' => $pending['date_of_birth'],
+                    'gender' => $pending['gender'] ?: $locked->gender,
+                    'bvn' => $bvn,
+                    'bvn_hash' => $pending['bvn_hash'],
+                    'bvn_verified_at' => now(),
+                    'tier' => max((int) $locked->tier, 1),
+                    'vfd_account_number' => $account['account_number'],
+                    'vfd_account_name' => $account['account_name'] ?: trim($pending['first_name'] . ' ' . $pending['last_name']),
+                    'vfd_account_created_at' => now(),
+                ])->save();
+
+                VirtualAccount::updateOrCreate(
+                    ['user_id' => $locked->id, 'bank_code' => config('kyc.vfd_nip_code')],
+                    [
+                        'bank_name' => config('kyc.vfd_bank_name'),
+                        'account_number' => $account['account_number'],
+                        'account_name' => $locked->vfd_account_name,
+                        'provider' => 'vfd',
+                        'provider_reference' => null,
+                        'provider_response' => ['was_duplicate' => $account['was_duplicate']],
+                        'status' => 'active',
+                        'failure_reason' => null,
+                    ],
+                );
+            });
+
+            $this->record($request, $user, 'account_creation', 'passed', '00', null, null, [
+                'account_last4' => substr($account['account_number'], -4),
+                'was_duplicate' => $account['was_duplicate'],
+            ]);
+
+            Cache::forget($this->bvnKey($user->id));
+            Cache::forget($this->faceKey($user->id));
+            Cache::forget('kyc_selfie_attempts:' . $user->id);
+        } finally {
+            $lock->release();
+        }
+
+        $user->refresh();
+
+        ActivityLogger::log(
+            userId: $user->id,
+            action: 'kyc_tier1_completed',
+            description: 'Tier 1 completed: BVN, liveness and face match passed; VFD account opened',
+            request: $request,
+            metadata: ['liveness' => $face['liveness'] ?? null, 'similarity' => $face['similarity'] ?? null],
+        );
+
+        // Referral reward is paid when the referred customer completes Tier 1.
+        try {
+            $this->referrals->handleKycCompleted($user);
+        } catch (\Throwable $e) {
+            report($e);
+        }
+
+        // Verified identity changes the customer's AML risk score.
+        try {
+            $this->risk->assess($user);
+        } catch (\Throwable $e) {
+            report($e);
+        }
+
+        return response()->json([
+            'message' => 'Your identity is verified and your SecureVest account is ready.',
+            'tier' => (int) $user->tier,
+            'next_step' => 'nin',
+            'account' => [
+                'bank_name' => config('kyc.vfd_bank_name'),
+                'account_number' => $user->vfd_account_number,
+                'account_name' => $user->vfd_account_name,
+            ],
+        ]);
+    }
+
+    // ─────────────────────────────────────────────────────────────────────
+    // Tier 2 and 3: built in the next piece
+    // ─────────────────────────────────────────────────────────────────────
+    public function verifyNin(Request $request)
+    {
+        if (!$request->user()->bvn_verified_at) {
+            throw ValidationException::withMessages(['nin' => ['Please verify your BVN first.']]);
+        }
+
+        abort(503, 'NIN verification will be available shortly.');
+    }
+
+    public function confirmNinOtp(Request $request)
+    {
+        abort(410, 'This step is no longer used. Please update the SecureVest app.');
+    }
+
+    public function verifyAddress(Request $request)
+    {
+        if (!$request->user()->nin_verified_at) {
+            throw ValidationException::withMessages(['address_line' => ['Please verify your NIN first.']]);
+        }
+
+        abort(503, 'Address verification will be available shortly.');
+    }
+
+    public function accounts(Request $request)
+    {
+        $accounts = $request->user()->virtualAccounts()->where('status', 'active')->get();
+
+        return response()->json(['accounts' => $accounts]);
+    }
+
+    // ─────────────────────────────────────────────────────────────────────
+    // Helpers
+    // ─────────────────────────────────────────────────────────────────────
+    private function available(): bool
+    {
+        return (bool) config('vfd.enabled') && $this->vfd->kycConfigured();
+    }
+
+    private function ensureAvailable(): void
+    {
+        if (!$this->available()) {
+            abort(503, 'Identity verification is temporarily unavailable. Please try again later.');
+        }
+    }
+
+    private function bvnKey(int $userId): string
+    {
+        return 'kyc_bvn_pending:' . $userId;
+    }
+
+    private function faceKey(int $userId): string
+    {
+        return 'kyc_face_passed:' . $userId;
+    }
+
+    private function properCase(?string $name): ?string
+    {
+        return $name ? mb_convert_case(trim($name), MB_CASE_TITLE) : null;
+    }
+
+    private function record(Request $request, User $user, string $step, string $outcome, ?string $code = null, ?float $score = null, ?string $message = null, array $meta = []): void
+    {
+        try {
+            KycVerification::create([
+                'user_id' => $user->id,
+                'step' => $step,
+                'outcome' => $outcome,
+                'provider' => 'vfd',
+                'provider_code' => $code,
+                'score' => $score,
+                'message' => $message ? mb_substr($message, 0, 255) : null,
+                'meta' => $meta ?: null,
+                'ip_address' => $request->ip(),
+            ]);
+        } catch (\Throwable $e) {
+            report($e);
+        }
+    }
+}===== app/Models/KycVerification.php
+<?php
+
+namespace App\Models;
+
+use Illuminate\Database\Eloquent\Model;
+
+/**
+ * Append-only evidence of KYC checks.
+ */
+class KycVerification extends Model
+{
+    const UPDATED_AT = null;
+
+    protected $fillable = [
+        'user_id', 'step', 'outcome', 'provider', 'provider_code',
+        'score', 'message', 'meta', 'ip_address',
+    ];
+
+    protected function casts(): array
+    {
+        return [
+            'score' => 'decimal:4',
+            'meta' => 'array',
+            'created_at' => 'datetime',
+        ];
+    }
+
+    protected static function booted(): void
+    {
+        static::updating(fn () => throw new \LogicException('KYC records cannot be changed.'));
+        static::deleting(fn () => throw new \LogicException('KYC records cannot be deleted.'));
+    }
+
+    public function user()
+    {
+        return $this->belongsTo(User::class);
+    }
+}===== database/migrations/2026_07_11_114416_create_transactions_table.php
+<?php
+
+use Illuminate\Database\Migrations\Migration;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\Schema;
+
+return new class extends Migration
+{
+    public function up(): void
+    {
+        Schema::create('transactions', function (Blueprint $table) {
+            $table->id();
+            $table->string('reference')->unique(); // your internal reference, e.g. TXN-XXXXXXXX
+
+            $table->foreignId('user_id')->constrained();
+            $table->foreignId('transaction_category_id')->nullable()->constrained();
+            $table->foreignId('merchant_id')->nullable()->constrained(); // for airtime/data/bills
+            $table->foreignId('beneficiary_id')->nullable()->constrained(); // for transfers
+
+            // Direction and nature
+            $table->enum('type', ['credit', 'debit']);
+            $table->enum('channel', ['app', 'ussd', 'web', 'api'])->default('app');
+
+            // Currency and amounts
+            $table->enum('currency', ['NGN', 'USD']);
+            $table->decimal('amount', 15, 2);
+            $table->decimal('fee', 15, 2)->default(0);
+            $table->decimal('total_amount', 15, 2); // amount + fee, for debits
+
+            // Balance snapshots — both currencies captured regardless of which
+            // one this transaction moved, so you always have a full picture
+            $table->decimal('ngn_balance_before', 15, 2);
+            $table->decimal('ngn_balance_after', 15, 2);
+            $table->decimal('usd_balance_before', 15, 2);
+            $table->decimal('usd_balance_after', 15, 2);
+
+            // Status and lifecycle
+            $table->enum('status', ['pending', 'successful', 'failed', 'reversed'])->default('pending');
+            $table->string('failure_reason')->nullable();
+            $table->timestamp('initiated_at')->useCurrent();
+            $table->timestamp('completed_at')->nullable();
+
+            // BaaS partner linkage
+            $table->string('provider')->nullable(); // e.g. your BaaS partner's name
+            $table->string('provider_reference')->nullable(); // their transaction ID
+            $table->json('provider_response')->nullable(); // raw response for debugging/reconciliation
+
+            // Context
+            $table->string('narration')->nullable(); // user-facing description
+            $table->string('ip_address')->nullable();
+            $table->foreignId('device_id')->nullable()->constrained('devices')->nullOnDelete();
+            $table->json('metadata')->nullable(); // anything category-specific (e.g. phone number for airtime)
+
+            $table->timestamps();
+
+            $table->index(['user_id', 'status']);
+            $table->index(['user_id', 'created_at']);
+            $table->index('provider_reference');
+        });
+    }
+
+    public function down(): void
+    {
+        Schema::dropIfExists('transactions');
+    }
+};===== app/Services/Vfd/VfdMoveService.php
+<?php
+
+namespace App\Services\Vfd;
+
+use App\Events\VfdTransferSettled;
+use App\Exceptions\VfdNotSentException;
+use App\Models\User;
+use App\Models\VfdTransfer;
+use Illuminate\Database\UniqueConstraintViolationException;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Log;
+
+/**
+ * Moves REAL naira at VFD. Every move starts from an account SecureVest
+ * controls: the customer's own VFD account, or the SecureVest corporate account.
+ *
+ *   debitToPool()     customer VFD account -> corporate account   (saving)
+ *   creditFromPool()  corporate account -> customer VFD account   (withdrawal, maturity, refund)
+ *   sendToUser()      customer VFD account -> another SecureVest customer
+ *   sendToBank()      customer VFD account -> any other bank
+ *   recheck()         ask VFD what happened to a pending move
+ *
+ * It does NOT touch wallet balances in our database: the caller does that.
+ *
+ * Rules:
+ *   - Every move is recorded in vfd_transfers BEFORE the VFD call.
+ *   - Same reference twice = same move; it is never sent a second time.
+ *   - 'failed' ONLY when VFD explicitly says so. Timeouts and unknown codes stay 'pending'.
+ *   - The caller must hold WalletLock for the customer while calling this.
+ *   - Invalid input -> \InvalidArgumentException (nothing recorded, nothing sent).
+ *   - Integration switched off or a failure before sending -> VfdNotSentException.
+ */
+class VfdMoveService
+{
+    public function __construct(private VfdClient $vfd)
+    {
+    }
+
+    // ─────────────────────────────────────────────────────────────────────
+    // Public moves
+    // ─────────────────────────────────────────────────────────────────────
+    public function debitToPool(User $user, string|float $amount, string $reference, string $purpose, string $narration): VfdTransfer
+    {
+        return $this->run($user, VfdTransfer::DEBIT_TO_POOL, $amount, $reference, $purpose, $narration, function () use ($user) {
+            $account = $this->ownAccount($user);
+
+            return ['kind' => VfdTransfer::INTRA, 'from' => $account, 'to' => $this->pool($account)];
+        });
+    }
+
+    public function creditFromPool(User $user, string|float $amount, string $reference, string $purpose, string $narration): VfdTransfer
+    {
+        return $this->run($user, VfdTransfer::CREDIT_FROM_POOL, $amount, $reference, $purpose, $narration, function () use ($user) {
+            // Money owed to a suspended customer can still be returned to their own account.
+            $account = $this->ownAccount($user, allowInactive: true);
+
+            return ['kind' => VfdTransfer::INTRA, 'from' => $this->pool($account), 'to' => $account];
+        });
+    }
+
+    public function sendToUser(User $sender, User $recipient, string|float $amount, string $reference, string $narration): VfdTransfer
+    {
+        return $this->run($sender, VfdTransfer::USER_TO_USER, $amount, $reference, 'transfer_to_user', $narration, function () use ($sender, $recipient) {
+            if ((int) $sender->id === (int) $recipient->id) {
+                throw new \DomainException('Cannot send to yourself.');
+            }
+
+            $from = $this->ownAccount($sender);
+
+            if (empty($recipient->vfd_account_number)) {
+                throw new \DomainException('Recipient has no VFD account.');
+            }
+
+            if ($recipient->status !== 'active') {
+                throw new \DomainException('Recipient account is not active.');
+            }
+
+            return [
+                'kind' => VfdTransfer::INTRA,
+                'from' => $from,
+                'to' => $recipient->vfd_account_number,
+                'to_name' => trim(($recipient->first_name ?? '') . ' ' . ($recipient->last_name ?? '')),
+            ];
+        });
+    }
+
+    /**
+     * @param string|float $charge What VFD itself will take from the sender's account
+     *                             on top of $amount (its fee + stamp duty). Used only
+     *                             for the balance pre-check.
+     */
+    public function sendToBank(User $sender, string $bankCode, string $accountNumber, string $accountName, string|float $amount, string $reference, string $narration, string|float $charge = 0): VfdTransfer
+    {
+        return $this->run($sender, VfdTransfer::USER_TO_BANK, $amount, $reference, 'transfer_to_bank', $narration, function () use ($sender, $bankCode, $accountNumber, $accountName, $charge) {
+            if (!preg_match('/^\d{10}$/', $accountNumber)) {
+                throw new \DomainException('Invalid destination account number.');
+            }
+
+            if ($bankCode === '' || trim($accountName) === '') {
+                throw new \DomainException('Recipient bank or name missing.');
+            }
+
+            return [
+                'kind' => VfdTransfer::INTER,
+                'from' => $this->ownAccount($sender),
+                'to' => $accountNumber,
+                'to_bank' => $bankCode,
+                'to_name' => trim($accountName),
+                'charge' => $this->money($charge),
+            ];
+        });
+    }
+
+    /**
+     * Ask VFD what happened to a pending move. Only changes the status on a
+     * definite answer.
+     */
+    public function recheck(VfdTransfer $transfer): VfdTransfer
+    {
+        if (!$transfer->isPending()) {
+            return $transfer;
+        }
+
+        $tsq = $this->vfd->transactionStatus($transfer->reference);
+
+        $this->applyOutcome($transfer, $tsq['outcome'], [
+            'vfd_code' => $tsq['code'],
+            'failure_reason' => $tsq['outcome'] === 'failed' ? ($tsq['message'] ?? 'Failed (status query)') : null,
+        ], countCheck: true);
+
+        return $transfer->refresh();
+    }
+
+    // ─────────────────────────────────────────────────────────────────────
+    // Core
+    // ─────────────────────────────────────────────────────────────────────
+    private function run(User $owner, string $direction, string|float $amount, string $reference, string $purpose, string $narration, callable $resolvePlan): VfdTransfer
+    {
+        if (!config('vfd.enabled')) {
+            throw new VfdNotSentException('VFD integration is switched off (VFD_ENABLED=false).');
+        }
+
+        try {
+            $prepared = $this->prepare($owner, $direction, $amount, $reference, $purpose, $narration, $resolvePlan);
+        } catch (\InvalidArgumentException|VfdNotSentException $e) {
+            throw $e;
+        } catch (\Throwable $e) {
+            Log::error('VfdMove: failed before sending', ['reference' => $reference, 'error' => $e->getMessage()]);
+
+            throw new VfdNotSentException('Transfer was not sent: ' . $e->getMessage(), 0, $e);
+        }
+
+        // Rejected or replayed: nothing to send.
+        if ($prepared instanceof VfdTransfer) {
+            return $prepared;
+        }
+
+        ['transfer' => $transfer, 'from' => $from, 'to' => $to, 'plan' => $plan, 'amount' => $amount] = $prepared;
+
+        // ── The VFD call ──────────────────────────────────────────────────
+        $result = $plan['kind'] === VfdTransfer::INTRA
+            ? $this->vfd->intraTransfer($from, $to, $amount, $reference, $narration)
+            : $this->vfd->interTransfer($from, $plan['to'], $plan['to_bank'], $plan['to_name'], $amount, $reference, $narration);
+
+        $this->applyOutcome($transfer, $result['outcome'], [
+            'vfd_code' => $result['code'],
+            'vfd_reference' => $result['vfd_reference'],
+            'session_id' => $result['session_id'],
+            'response' => is_array($result['raw']) ? $result['raw'] : ['body' => (string) $result['raw']],
+            'failure_reason' => $result['outcome'] === 'failed' ? ($result['message'] ?? $result['description']) : null,
+        ]);
+
+        $transfer->refresh();
+
+        // VFD often confirms within seconds: one quick re-check before handing back.
+        if ($transfer->isPending()) {
+            sleep(3);
+            $transfer = $this->recheck($transfer);
+        }
+
+        Log::info('VfdMove: finished', [
+            'reference' => $reference,
+            'user_id' => $owner->id,
+            'direction' => $direction,
+            'amount' => $amount,
+            'status' => $transfer->status,
+        ]);
+
+        return $transfer;
+    }
+
+    /**
+     * Everything before the VFD call. Returns a VfdTransfer when there is
+     * nothing to send (rejected or replayed), otherwise the pending record
+     * plus the enquiry data needed for the call.
+     */
+    private function prepare(User $owner, string $direction, string|float $amount, string $reference, string $purpose, string $narration, callable $resolvePlan): VfdTransfer|array
+    {
+        $amount = $this->money($amount);
+
+        if (!preg_match('/^[A-Za-z0-9\-_]{6,60}$/', $reference)) {
+            throw new \InvalidArgumentException('Invalid transfer reference.');
+        }
+
+        if (!preg_match('/^[a-z0-9_]{2,50}$/', $purpose)) {
+            throw new \InvalidArgumentException('Invalid transfer purpose.');
+        }
+
+        if (bccomp($amount, '0.00', 2) <= 0) {
+            throw new \InvalidArgumentException('Amount must be greater than zero.');
+        }
+
+        $maxMove = $this->money(config('vfd.max_move', 1000000));
+
+        if (bccomp($amount, $maxMove, 2) === 1) {
+            throw new \InvalidArgumentException('Amount exceeds the per-transfer limit of ₦' . number_format((float) $maxMove, 2) . '.');
+        }
+
+        // ── Same reference = same move ────────────────────────────────────
+        $existing = VfdTransfer::where('reference', $reference)->first();
+
+        if ($existing) {
+            return $this->replay($existing, $owner, $direction, $amount);
+        }
+
+        $base = [
+            'user_id' => $owner->id,
+            'reference' => $reference,
+            'direction' => $direction,
+            'purpose' => $purpose,
+            'amount' => $amount,
+            'narration' => mb_substr($narration, 0, 255),
+        ];
+
+        // ── Resolve accounts (only ones we are allowed to touch) ──────────
+        try {
+            $plan = $resolvePlan();
+        } catch (\DomainException $e) {
+            return $this->rejected($base + ['transfer_kind' => VfdTransfer::INTRA, 'from_account' => '', 'to_account' => ''], $e->getMessage());
+        }
+
+        $base += [
+            'transfer_kind' => $plan['kind'],
+            'from_account' => $plan['from'],
+            'to_account' => $plan['to'],
+            'to_bank_code' => $plan['to_bank'] ?? null,
+            'to_name' => $plan['to_name'] ?? null,
+        ];
+
+        // ── Live details + balance from VFD ───────────────────────────────
+        $from = $this->vfd->accountEnquiry($plan['from']);
+
+        if (!$from['success']) {
+            return $this->rejected($base, 'Source enquiry failed: ' . $from['message']);
+        }
+
+        $to = null;
+
+        if ($plan['kind'] === VfdTransfer::INTRA) {
+            $to = $this->vfd->accountEnquiry($plan['to']);
+
+            if (!$to['success']) {
+                return $this->rejected($base, 'Destination enquiry failed: ' . $to['message']);
+            }
+        }
+
+        $required = bcadd($amount, $plan['charge'] ?? '0.00', 2);
+
+        if (bccomp($from['account_balance'], $required, 2) < 0) {
+            if ($direction === VfdTransfer::CREDIT_FROM_POOL) {
+                Log::critical('VfdMove: CORPORATE ACCOUNT BALANCE TOO LOW', [
+                    'balance' => $from['account_balance'],
+                    'required' => $required,
+                    'reference' => $reference,
+                ]);
+            }
+
+            return $this->rejected($base, 'Insufficient balance in source account.');
+        }
+
+        // ── Record BEFORE the call ────────────────────────────────────────
+        try {
+            $transfer = VfdTransfer::create($base + ['status' => VfdTransfer::PENDING]);
+        } catch (UniqueConstraintViolationException $e) {
+            return $this->replay(VfdTransfer::where('reference', $reference)->firstOrFail(), $owner, $direction, $amount);
+        }
+
+        return ['transfer' => $transfer, 'from' => $from, 'to' => $to, 'plan' => $plan, 'amount' => $amount];
+    }
+
+    /**
+     * Move a PENDING row to its final state exactly once (row-locked).
+     * Fires VfdTransferSettled after the change is committed.
+     */
+    private function applyOutcome(VfdTransfer $transfer, string $outcome, array $fields, bool $countCheck = false): void
+    {
+        $settled = DB::transaction(function () use ($transfer, $outcome, $fields, $countCheck) {
+            $row = VfdTransfer::whereKey($transfer->id)->lockForUpdate()->first();
+
+            if (!$row || !$row->isPending()) {
+                return false;
+            }
+
+            $update = array_filter($fields, fn ($v) => $v !== null);
+
+            if ($countCheck) {
+                $update['check_attempts'] = $row->check_attempts + 1;
+                $update['last_checked_at'] = now();
+            }
+
+            $final = false;
+
+            if ($outcome === 'successful') {
+                $update['status'] = VfdTransfer::SUCCESSFUL;
+                $update['completed_at'] = now();
+                unset($update['failure_reason']);
+                $final = true;
+            } elseif ($outcome === 'failed') {
+                $update['status'] = VfdTransfer::FAILED;
+                $final = true;
+            }
+
+            $row->update($update);
+
+            return $final;
+        });
+
+        if ($settled) {
+            try {
+                VfdTransferSettled::dispatch($transfer->fresh());
+            } catch (\Throwable $e) {
+                // A listener failing must not undo a settled transfer; the
+                // settlement job picks up anything left unfinished.
+                report($e);
+            }
+        }
+    }
+
+    private function replay(VfdTransfer $existing, User $owner, string $direction, string $amount): VfdTransfer
+    {
+        if (
+            (int) $existing->user_id !== (int) $owner->id
+            || $existing->direction !== $direction
+            || bccomp($this->money($existing->amount), $amount, 2) !== 0
+        ) {
+            Log::warning('VfdMove: reference reused with different details', ['reference' => $existing->reference, 'user_id' => $owner->id]);
+
+            throw new \InvalidArgumentException('This reference was already used for a different transfer.');
+        }
+
+        return $existing->isPending() ? $this->recheck($existing) : $existing;
+    }
+
+    /** Nothing was sent to VFD. Recorded as failed for the audit trail. */
+    private function rejected(array $base, string $reason): VfdTransfer
+    {
+        Log::warning('VfdMove: rejected before sending', [
+            'reference' => $base['reference'],
+            'user_id' => $base['user_id'],
+            'reason' => $reason,
+        ]);
+
+        try {
+            return VfdTransfer::create($base + ['status' => VfdTransfer::FAILED, 'failure_reason' => $reason]);
+        } catch (UniqueConstraintViolationException $e) {
+            return VfdTransfer::where('reference', $base['reference'])->firstOrFail();
+        }
+    }
+
+    private function ownAccount(User $user, bool $allowInactive = false): string
+    {
+        if (empty($user->vfd_account_number)) {
+            throw new \DomainException('Customer has no VFD account.');
+        }
+
+        if (!$allowInactive && $user->status !== 'active') {
+            throw new \DomainException('Customer account is not active.');
+        }
+
+        return (string) $user->vfd_account_number;
+    }
+
+    private function pool(string $customerAccount): string
+    {
+        $pool = (string) config('vfd.corporate_account');
+
+        if ($pool === '' || $pool === $customerAccount) {
+            Log::critical('VfdMove: corporate account not configured correctly');
+
+            throw new \DomainException('Corporate account not configured.');
+        }
+
+        return $pool;
+    }
+
+    private function money(mixed $value): string
+    {
+        return number_format((float) $value, 2, '.', '');
+    }
+}

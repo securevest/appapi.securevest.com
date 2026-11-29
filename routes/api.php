@@ -19,6 +19,7 @@ use App\Http\Controllers\Auth\PasswordResetController;
 use App\Http\Controllers\Auth\PinController;
 use App\Http\Controllers\BillsController;
 use App\Http\Controllers\CardsController;
+use App\Http\Controllers\CurrencyConversionController;
 use App\Http\Controllers\DevToolsController;
 use App\Http\Controllers\KycController;
 use App\Http\Controllers\ReferralController;
@@ -85,12 +86,16 @@ Route::middleware('app.origin')->group(function () {
         Route::get('transfer/limits', [TransferController::class, 'limits']);
         Route::get('transfer/recent-user-recipients', [TransferController::class, 'recentUserRecipients']);
 
+        // Dollar wallet — read-only
+        Route::get('fx/rates', [CurrencyConversionController::class, 'rates']);
+
         // Lookups (paid provider calls / account-existence checks)
         Route::middleware('throttle:lookups')->group(function () {
             Route::post('transfer/resolve-account', [TransferController::class, 'resolveAccount']);
             Route::post('transfer/resolve-user', [TransferController::class, 'resolveUser']);
             Route::post('bills/validate-meter', [BillsController::class, 'validateMeter']);
             Route::post('bills/validate-iuc', [BillsController::class, 'validateIuc']);
+            Route::post('fx/quote', [CurrencyConversionController::class, 'quote']);
         });
 
         // Favourites
@@ -135,6 +140,7 @@ Route::middleware('app.origin')->group(function () {
             Route::post('bills/pay', [BillsController::class, 'pay']);
             Route::post('cards/request', [CardsController::class, 'store']);
             Route::post('cards/{cardRequest}/topup', [CardsController::class, 'topUp']);
+            Route::post('fx/convert', [CurrencyConversionController::class, 'convert']);
         });
     });
 });
@@ -144,7 +150,7 @@ Route::middleware('app.origin')->group(function () {
 //
 // Roles:
 //   super_admin  admin accounts and access; everything else
-//   finance      (CFO) savings rates, fees, transfer charges, referral amount, bill prices, reconciliation
+//   finance      (CFO) savings rates, fees, transfer charges, dollar rates, referral amount, bill prices, reconciliation
 //   compliance   (MLCO) sanctions screening, unlock/deactivate, risk overrides,
 //                AML alerts, security events, audit log and exports
 //   support      customer look-up, suspend, card requests

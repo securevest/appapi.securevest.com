@@ -6,11 +6,11 @@ namespace App\Support;
  * Which settings can be changed from the dashboard, and the safe range for each.
  * Anything not listed here cannot be changed by an admin.
  *
- * unit: percent | naira | usd | naira_per_usd
+ * unit: percent | naira | usd | naira_per_usd | hours
  */
 final class SettingRules
 {
-    public const GROUPS = ['savings', 'transfers', 'cards', 'referrals'];
+    public const GROUPS = ['savings', 'transfers', 'fx', 'cards', 'referrals'];
 
     /** @return array<string, array<string, array{label: string, description: string, unit: string, min: float, max: float, integer: bool}>> */
     public static function all(): array
@@ -33,6 +33,13 @@ final class SettingRules
                 'vfd_charge' => self::rule('VFD transfer charge', 'What VFD charges SecureVest for each bank transfer. Change only when VFD changes its pricing.', 'naira', 0, 500),
                 'stamp_duty' => self::rule('Stamp duty', 'Electronic money transfer levy on bank transfers at or above the threshold.', 'naira', 0, 500),
                 'stamp_duty_threshold' => self::rule('Stamp duty applies from', 'Bank transfers of this amount or more pay stamp duty.', 'naira', 0, 10000000),
+            ],
+            'fx' => [
+                'usd_buy_rate' => self::rule('Dollar buy rate', 'Naira a customer pays for $1 when converting Naira to dollars, or paying for a card in Naira.', 'naira_per_usd', 100, 10000),
+                'usd_sell_rate' => self::rule('Dollar sell rate', 'Naira a customer receives for $1 when converting dollars to Naira. Cannot be higher than the buy rate.', 'naira_per_usd', 100, 10000),
+                'max_usd_balance' => self::rule('Maximum dollar balance', 'The most a customer can hold in their dollar wallet.', 'usd', 0, 100000),
+                'min_conversion_usd' => self::rule('Minimum conversion', 'The smallest conversion, in dollars.', 'usd', 1, 1000),
+                'max_rate_age_hours' => self::rule('Pause conversions when rates are older than', "If either rate hasn't been changed for this long, conversions stop until finance sets the day's rates.", 'hours', 1, 168, true),
             ],
             'cards' => [
                 'virtual_ngn_fee' => self::rule('Virtual NGN card fee', 'Issuance fee for a virtual Naira (Verve) card.', 'naira', 0, 10000),
@@ -59,6 +66,7 @@ final class SettingRules
             'percent' => "{$n}%",
             'usd' => "\${$n}",
             'naira_per_usd' => "₦{$n} per \$1",
+            'hours' => number_format($value, 0) . ' hours',
             default => "₦{$n}",
         };
     }

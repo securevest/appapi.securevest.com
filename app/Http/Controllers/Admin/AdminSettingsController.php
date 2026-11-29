@@ -4,11 +4,13 @@ namespace App\Http\Controllers\Admin;
 
 use App\Http\Controllers\Controller;
 use App\Models\CardSetting;
+use App\Models\FxSetting;
 use App\Models\ReferralSetting;
 use App\Models\SavingsSetting;
 use App\Models\SettingChange;
 use App\Models\TransferSetting;
 use App\Services\CardSettingsService;
+use App\Services\FxSettings;
 use App\Services\ReferralSettingsService;
 use App\Services\SavingsSettingsService;
 use App\Services\TransferSettings;
@@ -27,9 +29,13 @@ class AdminSettingsController extends Controller
     private const MODELS = [
         'savings' => SavingsSetting::class,
         'transfers' => TransferSetting::class,
+        'fx' => FxSetting::class,
         'cards' => CardSetting::class,
         'referrals' => ReferralSetting::class,
     ];
+
+    /** Groups whose rows are created by their migration and have updated_by_admin_id. */
+    private const FIXED_ROW_GROUPS = ['transfers', 'fx'];
 
     public function index()
     {
@@ -76,9 +82,10 @@ class AdminSettingsController extends Controller
         $stored = $rule['integer'] ? (string) (int) $new : number_format($new, 2, '.', '');
         $admin = $request->user();
         $model = self::MODELS[$group];
-        $adminColumn = $group === 'transfers' ? 'updated_by_admin_id' : 'updated_by';
+        $fixedRows = in_array($group, self::FIXED_ROW_GROUPS, true);
+        $adminColumn = $fixedRows ? 'updated_by_admin_id' : 'updated_by';
 
-        $old = DB::transaction(function () use ($model, $group, $key, $rule, $new, $stored, $admin, $adminColumn, $data, $request) {
+        $old = DB::transaction(function () use ($model, $group, $key, $rule, $new, $stored, $admin, $adminColumn, $fixedRows, $data, $request) {
             $row = $model::where('key', $key)->lockForUpdate()->first();
             $old = $row ? round((float) $row->value, 2) : null;
 
@@ -86,10 +93,14 @@ class AdminSettingsController extends Controller
                 throw ValidationException::withMessages(['value' => ['That is already the current value.']]);
             }
 
+            if ($group === 'fx') {
+                $this->assertRatesInOrder($key, $new);
+            }
+
             if ($row) {
                 $row->forceFill(['value' => $stored, $adminColumn => $admin->id])->save();
-            } elseif ($group === 'transfers') {
-                abort(404); // transfer rows always exist (created by their migration)
+            } elseif ($fixedRows) {
+                abort(404); // these rows always exist (created by their migration)
             } else {
                 $model::create(['key' => $key, 'value' => $stored, 'description' => $rule['description'], 'updated_by' => $admin->id]);
             }
@@ -115,6 +126,7 @@ class AdminSettingsController extends Controller
             'cards' => app(CardSettingsService::class)->set($key, $stored, $admin->id),
             'referrals' => app(ReferralSettingsService::class)->set($key, $stored, $admin->id),
             'transfers' => app(TransferSettings::class)->forget(),
+            'fx' => app(FxSettings::class)->forget(),
         };
 
         $from = $old === null ? 'not set' : SettingRules::format($old, $rule['unit']);
@@ -123,5 +135,29 @@ class AdminSettingsController extends Controller
             'message' => "{$rule['label']} changed from {$from} to " . SettingRules::format($new, $rule['unit']) . '.',
             'setting' => ['key' => $key] + $rule + ['value' => $new],
         ]);
+    }
+
+    /**
+     * The sell rate (what a customer gets for $1) must never be above the buy
+     * rate (what a customer pays for $1), or converting back and forth would
+     * make money out of SecureVest.
+     */
+    private function assertRatesInOrder(string $key, float $new): void
+    {
+        if (!in_array($key, ['usd_buy_rate', 'usd_sell_rate'], true)) {
+            return;
+        }
+
+        $otherKey = $key === 'usd_buy_rate' ? 'usd_sell_rate' : 'usd_buy_rate';
+        $other = (float) FxSetting::where('key', $otherKey)->lockForUpdate()->value('value');
+
+        $buy = $key === 'usd_buy_rate' ? $new : $other;
+        $sell = $key === 'usd_sell_rate' ? $new : $other;
+
+        if ($sell > $buy) {
+            throw ValidationException::withMessages(['value' => [
+                'The sell rate (₦' . number_format($sell, 2) . ') cannot be higher than the buy rate (₦' . number_format($buy, 2) . '), or customers could make money converting back and forth.',
+            ]]);
+        }
     }
 }

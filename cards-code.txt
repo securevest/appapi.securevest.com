@@ -1,0 +1,444 @@
+===== app/Http/Controllers/Admin/AdminCardRequestsController.php
+<?php
+
+namespace App\Http\Controllers\Admin;
+
+use App\Http\Controllers\Controller;
+use App\Models\CardRequest;
+use App\Models\Transaction;
+use App\Models\TransactionCategory;
+use App\Models\User;
+use App\Services\ActivityLogger;
+use App\Services\TransactionHashService;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Str;
+use Illuminate\Validation\ValidationException;
+
+class AdminCardRequestsController extends Controller
+{
+    /**
+     * Only requests in these statuses can still be fulfilled or rejected.
+     * Anything already issued or rejected is final.
+     */
+    private const OPEN_STATUSES = ['pending', 'processing'];
+
+    public function __construct(private TransactionHashService $hashService) {}
+
+    public function index(Request $request)
+    {
+        $status = $request->query('status');
+
+        $query = CardRequest::with('user:id,first_name,last_name,email,phone_number')
+            ->orderByDesc('created_at');
+
+        if ($status) {
+            $query->where('status', $status);
+        }
+
+        return response()->json(['card_requests' => $query->paginate(20)]);
+    }
+
+    public function show(CardRequest $cardRequest)
+    {
+        $cardRequest->load('user', 'transaction');
+
+        return response()->json(['card_request' => $cardRequest]);
+    }
+
+    public function fulfill(Request $request, CardRequest $cardRequest)
+    {
+        $admin = $request->user();
+
+        $data = $request->validate([
+            'masked_pan' => ['nullable', 'string', 'max:30'],
+            'sudo_card_id' => ['nullable', 'string', 'max:100'],
+            'admin_notes' => ['nullable', 'string', 'max:1000'],
+        ]);
+
+        $updated = DB::transaction(function () use ($cardRequest, $data, $admin) {
+            // Lock the row so two admins clicking at once can't both act on it.
+            $locked = CardRequest::whereKey($cardRequest->id)->lockForUpdate()->firstOrFail();
+
+            $this->assertOpen($locked);
+
+            $locked->forceFill([
+                'status' => 'issued',
+                'masked_pan' => $data['masked_pan'] ?? null,
+                'sudo_card_id' => $data['sudo_card_id'] ?? null,
+                'admin_notes' => $data['admin_notes'] ?? $locked->admin_notes,
+                'fulfilled_by' => $admin->id,
+                'fulfilled_at' => now(),
+            ])->save();
+
+            return $locked;
+        });
+
+        ActivityLogger::log(
+            userId: $updated->user_id,
+            action: 'card_request_fulfilled',
+            description: "Admin {$admin->email} fulfilled card request #{$updated->id}",
+            request: $request,
+            metadata: ['card_request_id' => $updated->id, 'admin_id' => $admin->id],
+            subject: $updated,
+        );
+
+        return response()->json([
+            'message' => 'Card request marked as issued.',
+            'card_request' => $updated->fresh(),
+        ]);
+    }
+
+    public function reject(Request $request, CardRequest $cardRequest)
+    {
+        $admin = $request->user();
+
+        $data = $request->validate([
+            'admin_notes' => ['required', 'string', 'max:1000'],
+        ]);
+
+        $refunded = false;
+
+        $updated = DB::transaction(function () use ($cardRequest, $data, $admin, &$refunded) {
+            // Lock first, then check status, so a second reject (double click,
+            // retry, or another admin) sees "rejected" and stops before any refund.
+            $locked = CardRequest::whereKey($cardRequest->id)->lockForUpdate()->firstOrFail();
+
+            $this->assertOpen($locked);
+
+            if ($locked->fee > 0 && $locked->transaction_id) {
+                $user = User::whereKey($locked->user_id)->lockForUpdate()->firstOrFail();
+
+                $balanceBefore = (string) $user->ngn_balance;
+                $balanceAfter = bcadd($balanceBefore, (string) $locked->fee, 2);
+
+                $user->forceFill(['ngn_balance' => $balanceAfter])->save();
+
+                $category = TransactionCategory::where('slug', 'cards')->first();
+
+                $refundTxn = Transaction::create([
+                    'reference' => 'REFUND-' . Str::upper(Str::random(12)),
+                    'user_id' => $user->id,
+                    'transaction_category_id' => $category?->id,
+                    'type' => 'credit',
+                    'channel' => 'app',
+                    'currency' => 'NGN',
+                    'amount' => $locked->fee,
+                    'fee' => 0,
+                    'total_amount' => $locked->fee,
+                    'ngn_balance_before' => $balanceBefore,
+                    'ngn_balance_after' => $balanceAfter,
+                    'usd_balance_before' => $user->usd_balance,
+                    'usd_balance_after' => $user->usd_balance,
+                    'status' => 'successful',
+                    'initiated_at' => now(),
+                    'completed_at' => now(),
+                    'provider' => 'internal_wallet_transfer',
+                    'narration' => "Refund: rejected {$locked->card_type} card request",
+                ]);
+
+                $this->hashService->chainAndSave($refundTxn);
+
+                $refunded = true;
+            }
+
+            $locked->forceFill([
+                'status' => 'rejected',
+                'admin_notes' => $data['admin_notes'],
+                'fulfilled_by' => $admin->id,
+                'fulfilled_at' => now(),
+            ])->save();
+
+            return $locked;
+        });
+
+        ActivityLogger::log(
+            userId: $updated->user_id,
+            action: 'card_request_rejected',
+            description: "Admin {$admin->email} rejected card request #{$updated->id}" . ($refunded ? ' (fee refunded)' : ''),
+            request: $request,
+            metadata: ['card_request_id' => $updated->id, 'admin_id' => $admin->id, 'refunded' => $refunded],
+            subject: $updated,
+        );
+
+        return response()->json([
+            'message' => 'Card request rejected.',
+            'card_request' => $updated->fresh(),
+        ]);
+    }
+
+    private function assertOpen(CardRequest $cardRequest): void
+    {
+        if (!in_array($cardRequest->status, self::OPEN_STATUSES, true)) {
+            throw ValidationException::withMessages([
+                'status' => ["This card request is already {$cardRequest->status} and cannot be changed."],
+            ]);
+        }
+    }
+}===== app/Models/CardRequest.php
+<?php
+
+namespace App\Models;
+
+use Illuminate\Database\Eloquent\Model;
+
+class CardRequest extends Model
+{
+    protected $fillable = [
+        'user_id', 'card_type', 'currency', 'scheme',
+        'delivery_address', 'delivery_city', 'delivery_state',
+        'fee', 'transaction_id', 'status', 'admin_notes',
+        'fulfilled_by', 'fulfilled_at', 'sudo_card_id', 'masked_pan',
+    ];
+
+    protected function casts(): array
+    {
+        return [
+            'fee' => 'decimal:2',
+            'fulfilled_at' => 'datetime',
+        ];
+    }
+
+    public function user()
+    {
+        return $this->belongsTo(User::class);
+    }
+
+    public function transaction()
+    {
+        return $this->belongsTo(Transaction::class);
+    }
+
+    public function fulfilledBy()
+    {
+        return $this->belongsTo(Admin::class, 'fulfilled_by');
+    }
+}===== app/Http/Controllers/CardsController.php
+<?php
+
+namespace App\Http\Controllers;
+
+use App\Http\Requests\CardRequests\RequestCardRequest;
+use App\Models\CardRequest;
+use App\Models\Transaction;
+use App\Models\TransactionCategory;
+use App\Services\ActivityLogger;
+use App\Services\CardSettingsService;
+use App\Services\TransactionHashService;
+use App\Traits\VerifiesPin;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Str;
+use Illuminate\Validation\ValidationException;
+
+class CardsController extends Controller
+{
+    use VerifiesPin;
+
+    public function __construct(private CardSettingsService $settings) {}
+
+    public function index(Request $request)
+    {
+        $requests = CardRequest::where('user_id', $request->user()->id)
+            ->orderByDesc('created_at')
+            ->get();
+
+        return response()->json(['card_requests' => $requests]);
+    }
+
+    public function store(RequestCardRequest $request)
+    {
+        $user = $request->user();
+        $data = $request->validated();
+
+        $this->verifyPin($user, $data['pin']);
+
+        $rate = $this->settings->get('usd_ngn_rate', 1650.0);
+
+        $fee = match ($data['card_type']) {
+            'virtual' => $data['currency'] === 'NGN'
+                ? $this->settings->get('virtual_ngn_fee', 50.0)
+                : round($this->settings->get('virtual_usd_fee', 2.0) * $rate, 2),
+            'physical' => $this->settings->get('physical_ngn_fee', 100.0),
+        };
+
+        if ($user->ngn_balance < $fee) {
+            throw ValidationException::withMessages([
+                'fee' => ['Insufficient wallet balance.'],
+            ]);
+        }
+
+        $cardRequest = DB::transaction(function () use ($request, $user, $data, $fee) {
+            $lockedUser = \App\Models\User::where('id', $user->id)->lockForUpdate()->first();
+            $balanceBefore = $lockedUser->ngn_balance;
+            $balanceAfter = $balanceBefore - $fee;
+            $lockedUser->forceFill(['ngn_balance' => $balanceAfter])->save();
+
+            $category = TransactionCategory::where('slug', 'cards')->first();
+            $txn = Transaction::create([
+                'reference' => 'CARD-' . Str::upper(Str::random(12)),
+                'user_id' => $lockedUser->id,
+                'transaction_category_id' => $category?->id,
+                'type' => 'debit',
+                'channel' => 'app',
+                'currency' => 'NGN',
+                'amount' => $fee,
+                'fee' => 0,
+                'total_amount' => $fee,
+                'ngn_balance_before' => $balanceBefore,
+                'ngn_balance_after' => $balanceAfter,
+                'usd_balance_before' => $lockedUser->usd_balance,
+                'usd_balance_after' => $lockedUser->usd_balance,
+                'status' => 'successful',
+                'initiated_at' => now(),
+                'completed_at' => now(),
+                'provider' => 'internal_wallet_transfer',
+                'narration' => "{$data['card_type']} card issuance fee ({$data['currency']} {$data['scheme']})",
+                'ip_address' => $request->ip(),
+            ]);
+
+            app(TransactionHashService::class)->chainAndSave($txn);
+
+            return CardRequest::create([
+                'user_id' => $lockedUser->id,
+                'card_type' => $data['card_type'],
+                'currency' => $data['currency'],
+                'scheme' => $data['scheme'],
+                'delivery_address' => $data['delivery_address'] ?? null,
+                'delivery_city' => $data['delivery_city'] ?? null,
+                'delivery_state' => $data['delivery_state'] ?? null,
+                'fee' => $fee,
+                'transaction_id' => $txn->id,
+                'status' => 'pending',
+            ]);
+        });
+
+        ActivityLogger::log(
+            userId: $user->id,
+            action: 'card_requested',
+            description: "{$data['card_type']} card requested ({$data['currency']} {$data['scheme']})",
+            request: $request,
+            metadata: ['card_request_id' => $cardRequest->id],
+        );
+
+        return response()->json([
+            'message' => 'Your card request has been submitted.',
+            'card_request' => $cardRequest,
+            'new_wallet_balance' => $user->fresh()->ngn_balance,
+        ], 201);
+    }
+
+    public function settings()
+    {
+        return response()->json([
+            'virtual_ngn_fee' => $this->settings->get('virtual_ngn_fee', 50.0),
+            'virtual_usd_fee' => $this->settings->get('virtual_usd_fee', 2.0),
+            'physical_ngn_fee' => $this->settings->get('physical_ngn_fee', 100.0),
+            'usd_ngn_rate' => $this->settings->get('usd_ngn_rate', 1650.0),
+        ]);
+    }
+
+    public function topUp(Request $request, CardRequest $cardRequest)
+    {
+        if ($cardRequest->user_id !== $request->user()->id) {
+            abort(403);
+        }
+
+        if ($cardRequest->status !== 'issued') {
+            throw ValidationException::withMessages(['card' => ['This card is not yet active.']]);
+        }
+
+        $data = $request->validate([
+            'amount' => ['required', 'numeric', 'min:1'],
+            'pin' => ['required', 'digits:4'],
+        ]);
+
+        $user = $request->user();
+        $this->verifyPin($user, $data['pin']);
+
+        $amount = (float) $data['amount']; // in the card's own currency
+        $rate = $this->settings->get('usd_ngn_rate', 1650.0);
+        $ngnDebit = $cardRequest->currency === 'USD' ? round($amount * $rate, 2) : $amount;
+
+        if ($user->ngn_balance < $ngnDebit) {
+            throw ValidationException::withMessages(['amount' => ['Insufficient wallet balance.']]);
+        }
+
+        [$txn, $updatedCard] = DB::transaction(function () use ($user, $cardRequest, $amount, $ngnDebit, $rate, $request) {
+            $lockedUser = \App\Models\User::where('id', $user->id)->lockForUpdate()->first();
+
+            if ($lockedUser->ngn_balance < $ngnDebit) {
+                throw ValidationException::withMessages(['amount' => ['Insufficient wallet balance.']]);
+            }
+
+            $balanceBefore = $lockedUser->ngn_balance;
+            $balanceAfter = $balanceBefore - $ngnDebit;
+            $lockedUser->forceFill(['ngn_balance' => $balanceAfter])->save();
+
+            $category = TransactionCategory::where('slug', 'cards')->first();
+            $narration = $cardRequest->currency === 'USD'
+                ? "Card top-up: \${$amount} (rate ₦{$rate}/\$)"
+                : "Card top-up: ₦{$amount}";
+
+            $txn = Transaction::create([
+                'reference' => 'CARDTOPUP-' . Str::upper(Str::random(12)),
+                'user_id' => $lockedUser->id,
+                'transaction_category_id' => $category?->id,
+                'type' => 'debit',
+                'channel' => 'app',
+                'currency' => 'NGN',
+                'amount' => $ngnDebit,
+                'fee' => 0,
+                'total_amount' => $ngnDebit,
+                'ngn_balance_before' => $balanceBefore,
+                'ngn_balance_after' => $balanceAfter,
+                'usd_balance_before' => $lockedUser->usd_balance,
+                'usd_balance_after' => $lockedUser->usd_balance,
+                'status' => 'successful',
+                'initiated_at' => now(),
+                'completed_at' => now(),
+                'provider' => 'internal_wallet_transfer',
+                'narration' => $narration,
+                'ip_address' => $request->ip(),
+            ]);
+
+            app(TransactionHashService::class)->chainAndSave($txn);
+
+            $lockedCard = CardRequest::where('id', $cardRequest->id)->lockForUpdate()->first();
+            $lockedCard->forceFill(['balance' => $lockedCard->balance + $amount])->save();
+
+            return [$txn, $lockedCard->fresh()];
+        });
+
+        ActivityLogger::log(
+            userId: $user->id,
+            action: 'card_topup',
+            description: "Topped up card #{$cardRequest->id} with {$amount} {$cardRequest->currency}",
+            request: $request,
+            metadata: ['card_request_id' => $cardRequest->id, 'ngn_debit' => $ngnDebit],
+        );
+
+        return response()->json([
+            'message' => 'Card topped up successfully.',
+            'card_request' => $updatedCard,
+            'new_wallet_balance' => $user->fresh()->ngn_balance,
+        ], 201);
+    }
+
+    public function transaction(Request $request, CardRequest $cardRequest)
+    {
+        if ($cardRequest->user_id !== $request->user()->id) {
+            abort(403);
+        }
+
+        if (!$cardRequest->transaction_id) {
+            return response()->json(['transaction' => null]);
+        }
+
+        $transaction = Transaction::find($cardRequest->transaction_id);
+
+        return response()->json(['transaction' => $transaction]);
+    }
+
+
+}

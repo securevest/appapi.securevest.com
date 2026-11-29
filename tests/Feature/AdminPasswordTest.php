@@ -81,7 +81,7 @@ class AdminPasswordTest extends TestCase
         $super = $this->admin('super_admin', 'super@test.com');
 
         Sanctum::actingAs($super);
-        $this->postJson("/api/admin/admins/{$admin->id}/force-password-reset")->assertOk();
+        $this->postJson("/api/admin/admins/{$admin->id}/force-password-reset", ["reason" => "Suspected password leak"])->assertOk();
 
         $this->assertTrue($admin->fresh()->must_change_password);
 
