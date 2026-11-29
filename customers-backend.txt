@@ -1,0 +1,725 @@
+===== app/Http/Controllers/Admin/AdminUserController.php
+<?php
+
+namespace App\Http\Controllers\Admin;
+
+use App\Http\Controllers\Controller;
+use App\Models\AccountStatusLog;
+use App\Models\AmlAlert;
+use App\Models\Transaction;
+use App\Models\User;
+use App\Services\AccountLockService;
+use App\Services\ActivityLogger;
+use Illuminate\Http\Request;
+use Illuminate\Validation\ValidationException;
+
+class AdminUserController extends Controller
+{
+    public function __construct(private AccountLockService $accountLock) {}
+
+    public function index(Request $request)
+    {
+        $query = User::query();
+
+        if ($request->filled('status')) {
+            $query->where('status', $request->input('status'));
+        }
+
+        if ($request->filled('tier')) {
+            $query->where('tier', $request->input('tier'));
+        }
+
+        // Filters on the rating that applies (override first, then calculated).
+        if ($request->filled('risk_level') && in_array($request->input('risk_level'), ['low', 'medium', 'high'], true)) {
+            $query->whereRaw('COALESCE(risk_override_level, risk_level) = ?', [$request->input('risk_level')]);
+        }
+
+        if ($request->filled('search')) {
+            $search = $request->input('search');
+            $query->where(function ($q) use ($search) {
+                $q->where('username', 'like', "%{$search}%")
+                  ->orWhere('email', 'like', "%{$search}%")
+                  ->orWhere('first_name', 'like', "%{$search}%")
+                  ->orWhere('last_name', 'like', "%{$search}%");
+            });
+        }
+
+        $users = $query->orderByDesc('created_at')->paginate(25);
+
+        $users->getCollection()->each(fn (User $user) => $this->withRisk($user));
+
+        return response()->json($users);
+    }
+
+    public function show(User $user)
+    {
+        $user->load(['virtualAccounts', 'devices']);
+
+        return response()->json([
+            'user' => $this->withRisk($user),
+            'recent_transactions' => Transaction::where('user_id', $user->id)
+                ->orderByDesc('id')
+                ->limit(20)
+                ->get(),
+            'status_history' => AccountStatusLog::where('user_id', $user->id)
+                ->orderByDesc('id')
+                ->get(),
+            'aml_alerts' => AmlAlert::where('user_id', $user->id)
+                ->orderByDesc('id')
+                ->limit(20)
+                ->get(),
+        ]);
+    }
+
+    public function activityLogs(User $user)
+    {
+        $logs = $user->activityLogs()->orderByDesc('id')->paginate(50);
+        return response()->json($logs);
+    }
+
+    public function suspend(Request $request, User $user)
+    {
+        $data = $request->validate(['reason' => ['required', 'string', 'max:500']]);
+
+        if ($user->status === 'suspended') {
+            throw ValidationException::withMessages(['reason' => ['This user is already suspended.']]);
+        }
+
+        $log = $this->manualStatusChange($user, 'suspended', $data['reason'], $request);
+
+        return response()->json(['message' => 'User suspended.', 'log' => $log]);
+    }
+
+    public function unlock(Request $request, User $user)
+    {
+        $data = $request->validate(['reason' => ['required', 'string', 'max:500']]);
+
+        if ($user->status === 'active') {
+            throw ValidationException::withMessages(['reason' => ['This user is already active.']]);
+        }
+
+        $log = $this->accountLock->unlock($user, $data['reason'], $request->user()->id);
+
+        return response()->json(['message' => 'User reactivated.', 'log' => $log]);
+    }
+
+    public function deactivate(Request $request, User $user)
+    {
+        $data = $request->validate(['reason' => ['required', 'string', 'max:500']]);
+
+        $log = $this->manualStatusChange($user, 'deactivated', $data['reason'], $request);
+
+        return response()->json(['message' => 'User deactivated.', 'log' => $log]);
+    }
+
+    /**
+     * Risk fields are hidden from the mobile app; admins see them.
+     */
+    private function withRisk(User $user): User
+    {
+        return $user->makeVisible(User::RISK_FIELDS)->append('effective_risk_level');
+    }
+
+    private function manualStatusChange(User $user, string $status, string $reason, Request $request): AccountStatusLog
+    {
+        $user->forceFill(['status' => $status])->save();
+
+        if ($status !== 'active') {
+            $user->tokens()->delete();
+        }
+
+        $log = AccountStatusLog::create([
+            'user_id' => $user->id,
+            'status' => $status,
+            'reason' => $reason,
+            'changed_by' => $request->user()->id,
+            'is_system_generated' => false,
+            'effective_at' => now(),
+        ]);
+
+        ActivityLogger::log(
+            userId: $user->id,
+            action: "admin_{$status}_account",
+            description: "Admin {$request->user()->email}: {$reason}",
+            subject: $log,
+        );
+
+        return $log;
+    }
+}===== app/Http/Controllers/Admin/AdminAmlController.php
+<?php
+
+namespace App\Http\Controllers\Admin;
+
+use App\Http\Controllers\Controller;
+use App\Models\AmlAlert;
+use App\Models\AmlAlertAction;
+use App\Models\Transaction;
+use App\Models\User;
+use App\Services\ActivityLogger;
+use App\Services\CustomerRiskScoringService;
+use App\Services\TransactionMonitoringService;
+use App\Support\Csv;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Validation\Rule;
+use Illuminate\Validation\ValidationException;
+
+/**
+ * AML case management for the MLCO (compliance) and super admins.
+ *
+ * Every status change is written to aml_alert_actions (append-only), and
+ * every request is also recorded in admin_audit_logs by LogAdminAction.
+ */
+class AdminAmlController extends Controller
+{
+    private const OPEN_STATUSES = ['open', 'under_review'];
+
+    public function __construct(
+        private CustomerRiskScoringService $scoring,
+        private TransactionMonitoringService $monitoring,
+    ) {}
+
+    /**
+     * GET /api/admin/aml/summary
+     */
+    public function summary()
+    {
+        $byStatus = AmlAlert::selectRaw('status, COUNT(*) as total')->groupBy('status')->pluck('total', 'status');
+
+        $customersByRisk = User::selectRaw('COALESCE(risk_override_level, risk_level) as level, COUNT(*) as total')
+            ->groupBy('level')
+            ->pluck('total', 'level');
+
+        return response()->json([
+            'alerts' => [
+                'open' => (int) ($byStatus['open'] ?? 0),
+                'under_review' => (int) ($byStatus['under_review'] ?? 0),
+                'escalated' => (int) ($byStatus['escalated'] ?? 0),
+                'dismissed' => (int) ($byStatus['dismissed'] ?? 0),
+                'open_high' => AmlAlert::whereIn('status', self::OPEN_STATUSES)->where('severity', 'high')->count(),
+                'raised_last_7_days' => AmlAlert::where('created_at', '>=', now()->subDays(7))->count(),
+                'escalated_last_30_days' => AmlAlert::where('escalated_at', '>=', now()->subDays(30))->count(),
+            ],
+            'customers_by_risk' => [
+                'low' => (int) ($customersByRisk['low'] ?? 0),
+                'medium' => (int) ($customersByRisk['medium'] ?? 0),
+                'high' => (int) ($customersByRisk['high'] ?? 0),
+                'unrated' => (int) ($customersByRisk[''] ?? 0),
+            ],
+        ]);
+    }
+
+    /**
+     * GET /api/admin/aml/alerts?status=&severity=&rule=&user_id=&from=&to=
+     */
+    public function index(Request $request)
+    {
+        $alerts = $this->filtered($request)
+            ->with(['user:id,username,first_name,last_name,email', 'reviewer:id,name,email'])
+            ->orderByDesc('id')
+            ->paginate(25);
+
+        return response()->json(['alerts' => $alerts]);
+    }
+
+    /**
+     * GET /api/admin/aml/alerts/{amlAlert}
+     * The full case: alert, customer with risk rating, the transactions
+     * behind the alert, and the decision history.
+     */
+    public function show(AmlAlert $amlAlert)
+    {
+        $amlAlert->load(['reviewer:id,name,email', 'actions']);
+
+        $customer = User::withTrashed()->find($amlAlert->user_id);
+        $customer?->makeVisible(User::RISK_FIELDS)->append('effective_risk_level');
+
+        return response()->json([
+            'alert' => $amlAlert,
+            'customer' => $customer,
+            'transactions' => $this->relatedTransactions($amlAlert),
+        ]);
+    }
+
+    public function review(Request $request, AmlAlert $amlAlert)
+    {
+        $data = $request->validate(['notes' => ['nullable', 'string', 'max:2000']]);
+
+        return $this->transition($request, $amlAlert, 'under_review', ['open'], $data['notes'] ?? null);
+    }
+
+    public function dismiss(Request $request, AmlAlert $amlAlert)
+    {
+        $data = $request->validate(['notes' => ['required', 'string', 'min:10', 'max:2000']]);
+
+        return $this->transition($request, $amlAlert, 'dismissed', self::OPEN_STATUSES, $data['notes']);
+    }
+
+    public function escalate(Request $request, AmlAlert $amlAlert)
+    {
+        $data = $request->validate([
+            'notes' => ['required', 'string', 'min:10', 'max:2000'],
+            'vfd_reference' => ['nullable', 'string', 'max:100'],
+        ]);
+
+        return $this->transition(
+            $request, $amlAlert, 'escalated', self::OPEN_STATUSES, $data['notes'],
+            array_filter(['vfd_reference' => $data['vfd_reference'] ?? null]),
+        );
+    }
+
+    /**
+     * POST /api/admin/users/{user}/risk-override
+     * { level: "low" | "medium" | "high" | null, reason }
+     * null clears the override so the calculated rating applies again.
+     */
+    public function riskOverride(Request $request, User $user)
+    {
+        $data = $request->validate([
+            'level' => ['present', 'nullable', Rule::in(AmlAlert::SEVERITIES)],
+            'reason' => ['required', 'string', 'min:10', 'max:500'],
+        ]);
+
+        $admin = $request->user();
+        $previous = $user->risk_override_level;
+        $level = $data['level'];
+
+        $user->forceFill([
+            'risk_override_level' => $level,
+            'risk_override_reason' => $level ? $data['reason'] : null,
+            'risk_override_by' => $level ? $admin->id : null,
+            'risk_override_at' => $level ? now() : null,
+        ])->saveQuietly();
+
+        ActivityLogger::log(
+            userId: $user->id,
+            action: $level ? 'risk_override_set' : 'risk_override_cleared',
+            description: "Admin {$admin->email} " . ($level ? "set risk rating to {$level}" : 'cleared the risk override') . ": {$data['reason']}",
+            request: $request,
+            metadata: ['from' => $previous, 'to' => $level, 'admin_id' => $admin->id],
+        );
+
+        $user->makeVisible(User::RISK_FIELDS)->append('effective_risk_level');
+
+        return response()->json([
+            'message' => $level ? 'Risk rating override saved.' : 'Risk rating override cleared.',
+            'user' => $user,
+        ]);
+    }
+
+    /**
+     * GET /api/admin/aml/alerts/export  (same filters as the list)
+     */
+    public function export(Request $request)
+    {
+        $query = $this->filtered($request)
+            ->with(['user:id,username,first_name,last_name', 'reviewer:id,email', 'actions'])
+            ->orderBy('id');
+
+        $filename = 'securevest-aml-alerts-' . now()->format('Ymd-His') . '.csv';
+
+        return response()->streamDownload(function () use ($query) {
+            $out = fopen('php://output', 'w');
+            fwrite($out, "\xEF\xBB\xBF"); // UTF-8 BOM so Excel shows ₦ correctly
+
+            fputcsv($out, [
+                'Alert ID', 'Raised at', 'Rule', 'Severity', 'Status', 'Summary',
+                'Customer ID', 'Username', 'Customer name',
+                'Last reviewed by', 'Last reviewed at', 'Escalated at', 'Latest notes',
+                'Details', 'Decision history',
+            ]);
+
+            $query->chunk(500, function ($alerts) use ($out) {
+                foreach ($alerts as $alert) {
+                    $history = $alert->actions->map(fn (AmlAlertAction $a) => sprintf(
+                        '%s | %s | %s -> %s | %s%s',
+                        $a->created_at?->format('Y-m-d H:i'),
+                        $a->admin_email,
+                        $a->from_status,
+                        $a->to_status,
+                        $a->notes,
+                        !empty($a->metadata['vfd_reference']) ? ' | VFD ref ' . $a->metadata['vfd_reference'] : '',
+                    ))->implode(' || ');
+
+                    fputcsv($out, Csv::row([
+                        $alert->id,
+                        $alert->created_at,
+                        $alert->rule,
+                        $alert->severity,
+                        $alert->status,
+                        $alert->summary,
+                        $alert->user_id,
+                        $alert->user?->username,
+                        trim(($alert->user?->first_name ?? '') . ' ' . ($alert->user?->last_name ?? '')),
+                        $alert->reviewer?->email,
+                        $alert->reviewed_at,
+                        $alert->escalated_at,
+                        $alert->review_notes,
+                        $alert->details,
+                        $history,
+                    ]));
+                }
+            });
+
+            fclose($out);
+        }, $filename, ['Content-Type' => 'text/csv; charset=UTF-8']);
+    }
+
+    private function transition(
+        Request $request,
+        AmlAlert $alert,
+        string $to,
+        array $allowedFrom,
+        ?string $notes,
+        array $metadata = [],
+    ) {
+        $admin = $request->user();
+
+        $updated = DB::transaction(function () use ($alert, $to, $allowedFrom, $notes, $metadata, $admin) {
+            $locked = AmlAlert::whereKey($alert->id)->lockForUpdate()->firstOrFail();
+
+            if (!in_array($locked->status, $allowedFrom, true)) {
+                throw ValidationException::withMessages([
+                    'status' => ["This alert is {$locked->status} and cannot be moved to " . str_replace('_', ' ', $to) . '.'],
+                ]);
+            }
+
+            $from = $locked->status;
+
+            $locked->forceFill([
+                'status' => $to,
+                'reviewed_by' => $admin->id,
+                'reviewed_at' => now(),
+                'review_notes' => $notes ?? $locked->review_notes,
+                'escalated_at' => $to === 'escalated' ? now() : $locked->escalated_at,
+            ])->save();
+
+            AmlAlertAction::create([
+                'aml_alert_id' => $locked->id,
+                'admin_id' => $admin->id,
+                'admin_email' => $admin->email,
+                'from_status' => $from,
+                'to_status' => $to,
+                'notes' => $notes,
+                'metadata' => $metadata ?: null,
+            ]);
+
+            return $locked;
+        });
+
+        ActivityLogger::log(
+            userId: $updated->user_id,
+            action: "aml_alert_{$to}",
+            description: "Admin {$admin->email} moved AML alert #{$updated->id} to {$to}",
+            request: $request,
+            metadata: ['aml_alert_id' => $updated->id, 'admin_id' => $admin->id],
+            subject: $updated,
+        );
+
+        // Dismissing or escalating changes the customer's risk score.
+        if (in_array($to, ['dismissed', 'escalated'], true) && $updated->user) {
+            try {
+                if ($riskAlert = $this->scoring->assess($updated->user)) {
+                    $this->monitoring->notify(collect([$riskAlert]));
+                }
+            } catch (\Throwable $e) {
+                report($e);
+            }
+        }
+
+        return response()->json([
+            'message' => 'Alert moved to ' . str_replace('_', ' ', $to) . '.',
+            'alert' => $updated->fresh(['reviewer:id,name,email', 'actions']),
+        ]);
+    }
+
+    private function filtered(Request $request)
+    {
+        $data = $request->validate([
+            'status' => ['nullable', Rule::in(AmlAlert::STATUSES)],
+            'severity' => ['nullable', Rule::in(AmlAlert::SEVERITIES)],
+            'rule' => ['nullable', Rule::in(AmlAlert::RULES)],
+            'user_id' => ['nullable', 'integer'],
+            'from' => ['nullable', 'date'],
+            'to' => ['nullable', 'date'],
+        ]);
+
+        $query = AmlAlert::query();
+
+        foreach (['status', 'severity', 'rule', 'user_id'] as $field) {
+            if (!empty($data[$field])) {
+                $query->where($field, $data[$field]);
+            }
+        }
+
+        if (!empty($data['from'])) {
+            $query->whereDate('created_at', '>=', $data['from']);
+        }
+
+        if (!empty($data['to'])) {
+            $query->whereDate('created_at', '<=', $data['to']);
+        }
+
+        return $query;
+    }
+
+    /**
+     * The transactions behind an alert: the ones it names, or, for rules
+     * based on totals, the customer's NGN transactions in the 24 hours
+     * before the alert was raised.
+     */
+    private function relatedTransactions(AmlAlert $alert)
+    {
+        $details = $alert->details ?? [];
+        $ids = $details['transaction_ids'] ?? (isset($details['transaction_id']) ? [$details['transaction_id']] : []);
+
+        $query = Transaction::where('user_id', $alert->user_id)->orderBy('id');
+
+        if (!empty($ids)) {
+            return $query->whereIn('id', $ids)->get();
+        }
+
+        return $query->where('currency', 'NGN')
+            ->whereBetween('created_at', [$alert->created_at->copy()->subDay(), $alert->created_at])
+            ->limit(200)
+            ->get();
+    }
+}===== app/Models/User.php
+<?php
+
+namespace App\Models;
+
+use Illuminate\Database\Eloquent\Casts\Attribute;
+use Illuminate\Database\Eloquent\Factories\HasFactory;
+use Illuminate\Database\Eloquent\SoftDeletes;
+use Illuminate\Foundation\Auth\User as Authenticatable;
+use Illuminate\Notifications\Notifiable;
+use Laravel\Sanctum\HasApiTokens;
+
+/**
+ * @property int $id
+ * @property string|null $first_name
+ * @property string|null $last_name
+ * @property string $username
+ * @property string $email
+ * @property \Illuminate\Support\Carbon|null $email_verified_at
+ * @property string|null $phone_number
+ * @property \Illuminate\Support\Carbon|null $phone_verified_at
+ * @property string $password
+ * @property string|null $pin
+ * @property \Illuminate\Support\Carbon|null $pin_set_at
+ * @property int $tier
+ * @property string|null $date_of_birth
+ * @property string|null $gender
+ * @property string|null $nin
+ * @property string|null $nin_hash
+ * @property \Illuminate\Support\Carbon|null $nin_verified_at
+ * @property string|null $bvn
+ * @property string|null $bvn_hash
+ * @property \Illuminate\Support\Carbon|null $bvn_verified_at
+ * @property string|null $address_line
+ * @property string|null $city
+ * @property string|null $state
+ * @property string $country
+ * @property \Illuminate\Support\Carbon|null $address_verified_at
+ * @property string|null $profile_photo_url
+ * @property numeric $ngn_balance
+ * @property numeric $usd_balance
+ * @property string|null $otp_code
+ * @property \Illuminate\Support\Carbon|null $otp_expires_at
+ * @property string|null $otp_purpose
+ * @property int $otp_attempts
+ * @property string|null $referral_code
+ * @property int|null $referred_by
+ * @property string|null $vfd_account_number
+ * @property string|null $vfd_account_name
+ * @property \Illuminate\Support\Carbon|null $vfd_account_created_at
+ * @property string $status
+ * @property int|null $risk_score
+ * @property string|null $risk_level
+ * @property array|null $risk_factors
+ * @property \Illuminate\Support\Carbon|null $risk_assessed_at
+ * @property string|null $risk_override_level
+ * @property string|null $risk_override_reason
+ * @property int|null $risk_override_by
+ * @property \Illuminate\Support\Carbon|null $risk_override_at
+ * @property-read string|null $effective_risk_level
+ * @property string|null $device_token
+ * @property \Illuminate\Support\Carbon|null $last_login_at
+ * @property string|null $remember_token
+ * @property \Illuminate\Support\Carbon|null $created_at
+ * @property \Illuminate\Support\Carbon|null $updated_at
+ * @property \Illuminate\Support\Carbon|null $deleted_at
+ * @mixin \Eloquent
+ */
+class User extends Authenticatable
+{
+    use HasApiTokens, HasFactory, Notifiable, SoftDeletes;
+
+    /**
+     * Risk fields: shown only in admin responses (call makeVisible), never
+     * to the customer, since revealing a risk rating would tip them off.
+     */
+    public const RISK_FIELDS = [
+        'risk_score',
+        'risk_level',
+        'risk_factors',
+        'risk_assessed_at',
+        'risk_override_level',
+        'risk_override_reason',
+        'risk_override_by',
+        'risk_override_at',
+    ];
+
+    protected $fillable = [
+        'first_name',
+        'last_name',
+        'username',
+        'email',
+        'phone_number',
+        'password',
+        'date_of_birth',
+        'gender',
+        'referral_code',
+        'referred_by',
+    ];
+
+    /**
+     * Never sent to the app in any JSON response.
+     *
+     * Secrets (password, PIN, NIN, BVN and their hashes, OTP), internal
+     * bookkeeping fields, and AML risk fields. Fixes finding API-06.
+     */
+    protected $hidden = [
+        // Secrets
+        'password',
+        'pin',
+        'nin',
+        'nin_hash',
+        'bvn',
+        'bvn_hash',
+        'otp_code',
+        'remember_token',
+
+        // Internal state
+        'otp_expires_at',
+        'otp_purpose',
+        'otp_attempts',
+        'device_token',
+        'referred_by',
+        'deleted_at',
+
+        // AML (admin only)
+        'risk_score',
+        'risk_level',
+        'risk_factors',
+        'risk_assessed_at',
+        'risk_override_level',
+        'risk_override_reason',
+        'risk_override_by',
+        'risk_override_at',
+    ];
+
+    protected function casts(): array
+    {
+        return [
+            'email_verified_at' => 'datetime',
+            'phone_verified_at' => 'datetime',
+            'pin_set_at' => 'datetime',
+            'nin_verified_at' => 'datetime',
+            'bvn_verified_at' => 'datetime',
+            'address_verified_at' => 'datetime',
+            'otp_expires_at' => 'datetime',
+            'last_login_at' => 'datetime',
+            'vfd_account_created_at' => 'datetime',
+            'password' => 'hashed',
+            'pin' => 'hashed',
+            'nin' => 'encrypted',
+            'bvn' => 'encrypted',
+            'ngn_balance' => 'decimal:2',
+            'usd_balance' => 'decimal:2',
+            'risk_factors' => 'array',
+            'risk_assessed_at' => 'datetime',
+            'risk_override_at' => 'datetime',
+        ];
+    }
+
+    /**
+     * The rating that applies: the MLCO's override if set, otherwise the
+     * calculated rating. Not appended by default; admin responses append it.
+     */
+    protected function effectiveRiskLevel(): Attribute
+    {
+        return Attribute::make(
+            get: fn () => $this->risk_override_level ?? $this->risk_level,
+        );
+    }
+
+    public function referredUsers()
+    {
+        return $this->hasMany(User::class, 'referred_by');
+    }
+
+    public function referrer()
+    {
+        return $this->belongsTo(User::class, 'referred_by');
+    }
+
+    public function devices()
+    {
+        return $this->hasMany(Device::class);
+    }
+
+    public function activityLogs()
+    {
+        return $this->hasMany(ActivityLog::class);
+    }
+
+    public function statusLogs()
+    {
+        return $this->hasMany(AccountStatusLog::class, 'user_id');
+    }
+
+    public function transactions()
+    {
+        return $this->hasMany(Transaction::class);
+    }
+
+    public function beneficiaries()
+    {
+        return $this->hasMany(Beneficiary::class);
+    }
+
+    public function virtualAccounts()
+    {
+        return $this->hasMany(VirtualAccount::class);
+    }
+
+    public function savingsPlans()
+    {
+        return $this->hasMany(SavingsPlan::class);
+    }
+
+    public function amlAlerts()
+    {
+        return $this->hasMany(AmlAlert::class);
+    }
+
+    public function kycVerifications()
+    {
+        return $this->hasMany(KycVerification::class);
+    }
+
+    public static function generateReferralCode(string $username): string
+    {
+        $base = strtoupper(preg_replace('/[^A-Za-z0-9]/', '', $username));
+        $base = substr($base, 0, 6) ?: 'USER';
+
+        do {
+            $code = $base . strtoupper(substr(bin2hex(random_bytes(3)), 0, 4));
+        } while (self::where('referral_code', $code)->exists());
+
+        return $code;
+    }
+}
