@@ -9,25 +9,27 @@ use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Log;
 
 /**
- * SecureVest's direct connection to VFD (wallet API).
+ * SecureVest's direct connection to VFD.
  *
- *   accountEnquiry()    live balance + IDs of one of OUR accounts
- *   resolveRecipient()  account name for any bank account (NIP lookup)
- *   intraTransfer()     VFD account -> VFD account
- *   interTransfer()     VFD account -> another bank
- *   transactionStatus() ask VFD what happened to a reference (TSQ)
+ * Money:     accountEnquiry, resolveRecipient, intraTransfer, interTransfer, transactionStatus
+ * Identity:  getClientByBvn, checkLiveness, matchImage, verifyNin,
+ *            createIndividualAccount, updateClient
  *
  * Rules:
  *   - NEVER throws. Every method returns an array.
  *   - Transfers return an outcome: successful | failed | pending | unknown.
- *     Callers treat pending and unknown the same: hold, don't refund, re-query.
- *   - The access token is never logged; account numbers are masked.
+ *   - Never logs the access token, a full BVN or NIN, an image, or a full account number.
  */
 class VfdClient
 {
     public function configured(): bool
     {
         return (string) config('vfd.base_url') !== '' && (string) config('vfd.access_token') !== '';
+    }
+
+    public function kycConfigured(): bool
+    {
+        return $this->configured() && (string) config('vfd.kyc_url') !== '';
     }
 
     public function bankCode(): string
@@ -40,6 +42,11 @@ class VfdClient
         return rtrim((string) config('vfd.base_url'), '/');
     }
 
+    private function kycUrl(): string
+    {
+        return rtrim((string) config('vfd.kyc_url'), '/');
+    }
+
     private function http(int $timeout = 30): PendingRequest
     {
         return Http::withHeaders([
@@ -50,9 +57,313 @@ class VfdClient
             ->timeout($timeout);
     }
 
-    // ─────────────────────────────────────────────────────────────────────
-    // Account enquiry: live balance and IDs (our own accounts only)
-    // ─────────────────────────────────────────────────────────────────────
+    // ═════════════════════════════════════════════════════════════════════
+    // IDENTITY
+    // ═════════════════════════════════════════════════════════════════════
+
+    /**
+     * BVN lookup: the identity VFD holds for this BVN.
+     * success=false with a code: VFD refused (e.g. invalid BVN).
+     * success=false without a code: VFD could not be reached.
+     */
+    public function getClientByBvn(string $bvn): array
+    {
+        if (!$this->configured()) {
+            return ['success' => false, 'code' => null, 'message' => 'VFD is not configured.'];
+        }
+
+        try {
+            $response = $this->http(30)->get($this->baseUrl() . '/client', ['bvn' => $bvn]);
+        } catch (\Throwable $e) {
+            Log::warning('VFD BVN lookup: request failed', ['bvn_last4' => substr($bvn, -4), 'error' => $e->getMessage()]);
+
+            return ['success' => false, 'code' => null, 'message' => 'Could not reach the bank.'];
+        }
+
+        $json = $response->json();
+        $status = is_array($json) ? ($json['status'] ?? null) : null;
+
+        Log::info('VFD BVN lookup', ['bvn_last4' => substr($bvn, -4), 'http' => $response->status(), 'status' => $status]);
+
+        if (!$response->successful() || $status !== '00' || !is_array($json['data'] ?? null)) {
+            return [
+                'success' => false,
+                'code' => $status ? (string) $status : null,
+                'message' => (is_array($json) ? ($json['message'] ?? null) : null) ?? 'BVN lookup failed.',
+            ];
+        }
+
+        $d = $json['data'];
+
+        return [
+            'success' => true,
+            'first_name' => $d['firstName'] ?? null,
+            'middle_name' => $d['middleName'] ?? null,
+            'last_name' => $d['lastName'] ?? null,
+            'date_of_birth' => $d['dateOfBirth'] ?? null,
+            'gender' => $d['gender'] ?? null,
+            'phone' => $d['phoneNo'] ?? null,
+        ];
+    }
+
+    /**
+     * Liveness: probability (0-1) that the image is a live person.
+     */
+    public function checkLiveness(string $base64Image): array
+    {
+        if (!$this->configured()) {
+            return ['success' => false, 'code' => null, 'message' => 'VFD is not configured.'];
+        }
+
+        try {
+            $response = $this->http(60)->post($this->baseUrl() . '/checkliveness', ['base64Image' => $base64Image]);
+        } catch (\Throwable $e) {
+            Log::warning('VFD liveness: request failed', ['error' => $e->getMessage()]);
+
+            return ['success' => false, 'code' => null, 'message' => 'Could not reach the bank.'];
+        }
+
+        $json = $response->json();
+        $status = is_array($json) ? ($json['status'] ?? null) : null;
+        $data = is_array($json) ? ($json['data'] ?? []) : [];
+
+        Log::info('VFD liveness', ['http' => $response->status(), 'status' => $status, 'probability' => $data['probability'] ?? null]);
+
+        if (!$response->successful() || $status !== '00' || !isset($data['probability']) || !is_numeric($data['probability'])) {
+            return [
+                'success' => false,
+                'code' => $status ? (string) $status : null,
+                'message' => (is_array($json) ? ($json['message'] ?? null) : null) ?? 'Liveness check failed.',
+            ];
+        }
+
+        return [
+            'success' => true,
+            'probability' => (float) $data['probability'],
+            'score' => isset($data['score']) && is_numeric($data['score']) ? (float) $data['score'] : null,
+            'quality' => isset($data['quality']) && is_numeric($data['quality']) ? (float) $data['quality'] : null,
+        ];
+    }
+
+    /**
+     * Face match: does this image match the photo on the BVN record?
+     */
+    public function matchImage(string $base64Image, string $bvn): array
+    {
+        if (!$this->kycConfigured()) {
+            return ['success' => false, 'code' => null, 'message' => 'VFD KYC is not configured.'];
+        }
+
+        try {
+            $response = $this->http(60)->post($this->kycUrl() . '/image/match', [
+                'base64Image' => $base64Image,
+                'bvn' => $bvn,
+            ]);
+        } catch (\Throwable $e) {
+            Log::warning('VFD face match: request failed', ['bvn_last4' => substr($bvn, -4), 'error' => $e->getMessage()]);
+
+            return ['success' => false, 'code' => null, 'message' => 'Could not reach the bank.'];
+        }
+
+        $json = $response->json();
+        $status = is_array($json) ? ($json['status'] ?? null) : null;
+        $data = is_array($json) ? ($json['data'] ?? []) : [];
+
+        Log::info('VFD face match', [
+            'bvn_last4' => substr($bvn, -4),
+            'http' => $response->status(),
+            'status' => $status,
+            'is_match' => $data['isMatch'] ?? null,
+            'score' => $data['similarityScore'] ?? null,
+        ]);
+
+        if (!$response->successful() || $status !== '00' || !array_key_exists('isMatch', $data)) {
+            return [
+                'success' => false,
+                'code' => $status ? (string) $status : null,
+                'message' => (is_array($json) ? ($json['message'] ?? null) : null) ?? 'Face match failed.',
+            ];
+        }
+
+        return [
+            'success' => true,
+            'is_match' => filter_var($data['isMatch'], FILTER_VALIDATE_BOOLEAN),
+            'similarity_score' => isset($data['similarityScore']) && is_numeric($data['similarityScore']) ? (float) $data['similarityScore'] : null,
+        ];
+    }
+
+    /**
+     * NIN lookup (used at Tier 2).
+     */
+    public function verifyNin(string $nin): array
+    {
+        if (!$this->kycConfigured()) {
+            return ['success' => false, 'code' => null, 'message' => 'VFD KYC is not configured.'];
+        }
+
+        try {
+            $response = $this->http(30)->post($this->kycUrl() . '/verify/nin', ['idNumber' => $nin]);
+        } catch (\Throwable $e) {
+            Log::warning('VFD NIN lookup: request failed', ['nin_last4' => substr($nin, -4), 'error' => $e->getMessage()]);
+
+            return ['success' => false, 'code' => null, 'message' => 'Could not reach the bank.'];
+        }
+
+        $json = $response->json();
+        $status = is_array($json) ? ($json['status'] ?? null) : null;
+        $data = is_array($json) ? ($json['data'] ?? []) : [];
+
+        Log::info('VFD NIN lookup', ['nin_last4' => substr($nin, -4), 'http' => $response->status(), 'status' => $status, 'valid' => $data['valid'] ?? null]);
+
+        if (!$response->successful() || $status !== '00') {
+            return [
+                'success' => false,
+                'code' => $status ? (string) $status : null,
+                'message' => (is_array($json) ? ($json['message'] ?? null) : null) ?? 'NIN lookup failed.',
+            ];
+        }
+
+        return [
+            'success' => true,
+            'valid' => filter_var($data['valid'] ?? false, FILTER_VALIDATE_BOOLEAN),
+            'first_name' => $data['firstName'] ?? null,
+            'middle_name' => $data['middleName'] ?? null,
+            'last_name' => $data['lastName'] ?? null,
+            'date_of_birth' => $data['dateOfBirth'] ?? null,
+            'gender' => $data['gender'] ?? null,
+        ];
+    }
+
+    /**
+     * Opens a Tier 1 individual account from BVN + date of birth.
+     * If VFD says the client already exists (01), asks for a new account
+     * number tied to the existing client record.
+     */
+    public function createIndividualAccount(string $bvn, string $dateOfBirthYmd): array
+    {
+        if (!$this->configured()) {
+            return ['success' => false, 'code' => null, 'message' => 'VFD is not configured.'];
+        }
+
+        try {
+            $dob = \Carbon\Carbon::createFromFormat('!Y-m-d', $dateOfBirthYmd)->format('d-M-Y');
+        } catch (\Throwable) {
+            return ['success' => false, 'code' => null, 'message' => 'Invalid date of birth.'];
+        }
+
+        $url = $this->baseUrl() . '/client/tiers/individual?' . http_build_query(['bvn' => $bvn, 'dateOfBirth' => $dob]);
+
+        try {
+            $response = $this->http(60)->post($url);
+        } catch (\Throwable $e) {
+            // Never log $url: it contains the BVN.
+            Log::warning('VFD create account: request failed', ['bvn_last4' => substr($bvn, -4), 'error' => $e->getMessage()]);
+
+            return ['success' => false, 'code' => null, 'message' => 'Could not reach the bank.'];
+        }
+
+        $json = $response->json();
+        $status = is_array($json) ? ($json['status'] ?? null) : null;
+        $data = is_array($json) ? ($json['data'] ?? []) : [];
+
+        Log::info('VFD create account', [
+            'bvn_last4' => substr($bvn, -4),
+            'http' => $response->status(),
+            'status' => $status,
+            'account_last4' => isset($data['accountNo']) ? substr((string) $data['accountNo'], -4) : null,
+        ]);
+
+        if ($response->successful() && $status === '00' && !empty($data['accountNo'])) {
+            return [
+                'success' => true,
+                'account_number' => (string) $data['accountNo'],
+                'account_name' => trim(($data['firstname'] ?? '') . ' ' . ($data['lastname'] ?? '')),
+                'was_duplicate' => false,
+            ];
+        }
+
+        if ($status === '01' && !empty($data['accountNo'])) {
+            return $this->createDuplicateIndividualAccount((string) $data['accountNo']);
+        }
+
+        return [
+            'success' => false,
+            'code' => $status ? (string) $status : null,
+            'message' => $this->detailedError(is_array($json) ? $json : []),
+        ];
+    }
+
+    private function createDuplicateIndividualAccount(string $previousAccountNo): array
+    {
+        try {
+            $response = $this->http(60)->post(
+                $this->baseUrl() . '/client/tiers/individual?' . http_build_query(['previousAccountNo' => $previousAccountNo])
+            );
+        } catch (\Throwable $e) {
+            Log::warning('VFD duplicate account: request failed', ['previous_last4' => substr($previousAccountNo, -4), 'error' => $e->getMessage()]);
+
+            return ['success' => false, 'code' => null, 'message' => 'Could not reach the bank.'];
+        }
+
+        $json = $response->json();
+        $status = is_array($json) ? ($json['status'] ?? null) : null;
+        $data = is_array($json) ? ($json['data'] ?? []) : [];
+
+        Log::info('VFD duplicate account', ['previous_last4' => substr($previousAccountNo, -4), 'status' => $status]);
+
+        if (!$response->successful() || $status !== '00' || empty($data['accountNo'])) {
+            return [
+                'success' => false,
+                'code' => $status ? (string) $status : null,
+                'message' => (is_array($json) ? ($json['message'] ?? null) : null) ?? 'Failed to open the account.',
+            ];
+        }
+
+        return [
+            'success' => true,
+            'account_number' => (string) $data['accountNo'],
+            'account_name' => trim(($data['firstname'] ?? '') . ' ' . ($data['lastname'] ?? '')),
+            'was_duplicate' => true,
+        ];
+    }
+
+    /**
+     * Tier upgrade: adds NIN (Tier 2) and address (Tier 3) to the VFD client.
+     */
+    public function updateClient(string $accountNo, array $fields): array
+    {
+        if (!$this->configured()) {
+            return ['success' => false, 'code' => null, 'message' => 'VFD is not configured.'];
+        }
+
+        try {
+            $response = $this->http(60)->post($this->baseUrl() . '/client/update', ['accountNo' => $accountNo] + $fields);
+        } catch (\Throwable $e) {
+            Log::warning('VFD client update: request failed', ['account' => $this->mask($accountNo), 'error' => $e->getMessage()]);
+
+            return ['success' => false, 'code' => null, 'message' => 'Could not reach the bank.'];
+        }
+
+        $json = $response->json();
+        $status = is_array($json) ? ($json['status'] ?? null) : null;
+
+        Log::info('VFD client update', ['account' => $this->mask($accountNo), 'status' => $status, 'fields' => array_keys($fields)]);
+
+        if (!$response->successful() || $status !== '00') {
+            return [
+                'success' => false,
+                'code' => $status ? (string) $status : null,
+                'message' => $this->detailedError(is_array($json) ? $json : []),
+            ];
+        }
+
+        return ['success' => true, 'message' => $json['message'] ?? 'Updated.'];
+    }
+
+    // ═════════════════════════════════════════════════════════════════════
+    // MONEY
+    // ═════════════════════════════════════════════════════════════════════
+
     public function accountEnquiry(string $accountNumber): array
     {
         if (!$this->configured()) {
@@ -112,9 +423,6 @@ class VfdClient
         ];
     }
 
-    // ─────────────────────────────────────────────────────────────────────
-    // Recipient name lookup (any bank)
-    // ─────────────────────────────────────────────────────────────────────
     public function resolveRecipient(string $accountNumber, string $bankCode): array
     {
         if (!$this->configured()) {
@@ -162,10 +470,6 @@ class VfdClient
         ];
     }
 
-    // ─────────────────────────────────────────────────────────────────────
-    // Intra transfer: VFD account -> VFD account.
-    // $from and $to are successful accountEnquiry() results.
-    // ─────────────────────────────────────────────────────────────────────
     public function intraTransfer(array $from, array $to, string $amount, string $reference, string $remark): array
     {
         $amount = $this->money($amount);
@@ -200,10 +504,6 @@ class VfdClient
         ], 'intra');
     }
 
-    // ─────────────────────────────────────────────────────────────────────
-    // Inter transfer: VFD account -> another bank.
-    // $from is a successful accountEnquiry() result; $toName from resolveRecipient().
-    // ─────────────────────────────────────────────────────────────────────
     public function interTransfer(array $from, string $toAccount, string $toBank, string $toName, string $amount, string $reference, string $remark): array
     {
         $amount = $this->money($amount);
@@ -234,10 +534,6 @@ class VfdClient
         ], 'inter');
     }
 
-    // ─────────────────────────────────────────────────────────────────────
-    // Transaction status query (TSQ). "Not found" is never treated as failed
-    // unless the caller explicitly asks for it.
-    // ─────────────────────────────────────────────────────────────────────
     public function transactionStatus(string $reference, bool $notFoundMeansFailed = false): array
     {
         if (!$this->configured()) {
@@ -294,13 +590,12 @@ class VfdClient
         return ['outcome' => $outcome, 'code' => $txnStatus ?: null, 'message' => $meta['description'], 'raw' => $json];
     }
 
-    // ─────────────────────────────────────────────────────────────────────
+    // ═════════════════════════════════════════════════════════════════════
     // Helpers
-    // ─────────────────────────────────────────────────────────────────────
+    // ═════════════════════════════════════════════════════════════════════
     private function send(array $payload, string $kind): array
     {
         if (!$this->configured()) {
-            // Nothing was sent, so "failed" is accurate here.
             return $this->transferResult('failed', null, 'VFD is not configured', null, null, null, null);
         }
 
@@ -355,7 +650,6 @@ class VfdClient
             default => 'unknown',
         };
 
-        // A 5xx with a "failed" body is not trustworthy enough to refund on.
         if ($outcome === 'failed' && $response->serverError()) {
             $outcome = 'unknown';
         }
@@ -369,6 +663,31 @@ class VfdClient
             $json['data']['sessionId'] ?? null,
             $json,
         );
+    }
+
+    /** VFD's diagnostic detail (bvnValidation, nameMatch, ...) instead of a generic message. */
+    private function detailedError(array $json): string
+    {
+        $message = $json['message'] ?? 'Request failed.';
+        $data = $json['data'] ?? null;
+
+        if (!is_array($data)) {
+            return $message;
+        }
+
+        $details = [];
+
+        foreach (['bvnVerification' => 'BVN lookup', 'bvnValidation' => 'BVN validation', 'ninVerification' => 'NIN lookup', 'ninValidation' => 'NIN validation'] as $key => $label) {
+            if (!empty($data[$key])) {
+                $details[] = "{$label}: {$data[$key]}";
+            }
+        }
+
+        if (isset($data['nameMatch'])) {
+            $details[] = 'Name match: ' . (filter_var($data['nameMatch'], FILTER_VALIDATE_BOOLEAN) ? 'Yes' : 'No');
+        }
+
+        return $details ? $message . ' (' . implode('; ', $details) . ')' : $message;
     }
 
     private function transferResult(string $outcome, ?string $code, string $description, ?string $message, ?string $vfdReference, ?string $sessionId, mixed $raw): array

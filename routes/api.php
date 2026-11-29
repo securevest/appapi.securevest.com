@@ -60,11 +60,13 @@ Route::middleware('app.origin')->group(function () {
         Route::post('pin/create', [PinController::class, 'create'])->middleware('throttle:pin');
         Route::post('pin/verify', [PinController::class, 'verify'])->middleware('throttle:pin');
 
-        // KYC (paid third-party calls)
+        // KYC with VFD (paid third-party calls)
+        Route::get('kyc/status', [KycController::class, 'status']);
         Route::middleware('throttle:kyc')->group(function () {
+            Route::post('kyc/verify-bvn', [KycController::class, 'verifyBvn']);
+            Route::post('kyc/verify-selfie', [KycController::class, 'verifySelfie']);
             Route::post('kyc/verify-nin', [KycController::class, 'verifyNin']);
             Route::post('kyc/confirm-nin-otp', [KycController::class, 'confirmNinOtp']);
-            Route::post('kyc/verify-bvn', [KycController::class, 'verifyBvn']);
             Route::post('kyc/verify-address', [KycController::class, 'verifyAddress']);
         });
         Route::get('wallet/accounts', [KycController::class, 'accounts']);

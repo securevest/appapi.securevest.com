@@ -25,8 +25,10 @@ use Laravel\Sanctum\HasApiTokens;
  * @property string|null $date_of_birth
  * @property string|null $gender
  * @property string|null $nin
+ * @property string|null $nin_hash
  * @property \Illuminate\Support\Carbon|null $nin_verified_at
  * @property string|null $bvn
+ * @property string|null $bvn_hash
  * @property \Illuminate\Support\Carbon|null $bvn_verified_at
  * @property string|null $address_line
  * @property string|null $city
@@ -42,6 +44,9 @@ use Laravel\Sanctum\HasApiTokens;
  * @property int $otp_attempts
  * @property string|null $referral_code
  * @property int|null $referred_by
+ * @property string|null $vfd_account_number
+ * @property string|null $vfd_account_name
+ * @property \Illuminate\Support\Carbon|null $vfd_account_created_at
  * @property string $status
  * @property int|null $risk_score
  * @property string|null $risk_level
@@ -95,16 +100,17 @@ class User extends Authenticatable
     /**
      * Never sent to the app in any JSON response.
      *
-     * Secrets (password, PIN, NIN, BVN, OTP), internal bookkeeping fields
-     * the app has no use for (OTP state, push token, soft-delete marker,
-     * referrer's internal user ID), and AML risk fields. Fixes finding API-06.
+     * Secrets (password, PIN, NIN, BVN and their hashes, OTP), internal
+     * bookkeeping fields, and AML risk fields. Fixes finding API-06.
      */
     protected $hidden = [
         // Secrets
         'password',
         'pin',
         'nin',
+        'nin_hash',
         'bvn',
+        'bvn_hash',
         'otp_code',
         'remember_token',
 
@@ -138,6 +144,7 @@ class User extends Authenticatable
             'address_verified_at' => 'datetime',
             'otp_expires_at' => 'datetime',
             'last_login_at' => 'datetime',
+            'vfd_account_created_at' => 'datetime',
             'password' => 'hashed',
             'pin' => 'hashed',
             'nin' => 'encrypted',
@@ -209,6 +216,11 @@ class User extends Authenticatable
     public function amlAlerts()
     {
         return $this->hasMany(AmlAlert::class);
+    }
+
+    public function kycVerifications()
+    {
+        return $this->hasMany(KycVerification::class);
     }
 
     public static function generateReferralCode(string $username): string

@@ -2,341 +2,444 @@
 
 namespace App\Http\Controllers;
 
-use App\Http\Requests\Kyc\VerifyAddressRequest;
 use App\Http\Requests\Kyc\VerifyBvnRequest;
-use App\Http\Requests\Kyc\VerifyNinOtpRequest;
-use App\Http\Requests\Kyc\VerifyNinRequest;
-use App\Jobs\ProvisionVirtualAccountsJob;
-use App\Mail\OtpMail;
+use App\Http\Requests\Kyc\VerifySelfieRequest;
+use App\Models\KycVerification;
+use App\Models\User;
+use App\Models\VirtualAccount;
 use App\Services\ActivityLogger;
-use App\Services\BankSimulatorService;
+use App\Services\CustomerRiskScoringService;
+use App\Services\ReferralRewardService;
+use App\Services\Vfd\VfdClient;
+use App\Support\IdentityMatch;
 use Illuminate\Http\Request;
-use Illuminate\Support\Facades\Hash;
+use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\Crypt;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
-use Illuminate\Support\Facades\Mail;
 use Illuminate\Validation\ValidationException;
 
+/**
+ * KYC against VFD Microfinance Bank.
+ *
+ *   Tier 1  POST kyc/verify-bvn     BVN + date of birth + name -> VFD BVN lookup
+ *           POST kyc/verify-selfie  liveness -> face match vs BVN photo -> VFD account opened
+ *   Tier 2  NIN                     (next piece)
+ *   Tier 3  address + proof         (next piece)
+ *
+ *   GET kyc/status                  where the customer is, and what's next
+ *
+ * Every check is recorded in kyc_verifications. Selfies are never stored.
+ * The full BVN is never logged and is encrypted even in the cache.
+ */
 class KycController extends Controller
 {
-    private const NIN_OTP_MAX_ATTEMPTS = 5;
-    private const NIN_OTP_EXPIRY_MINUTES = 10;
-    private const NIN_OTP_RESEND_COOLDOWN_SECONDS = 30;
+    public function __construct(
+        private VfdClient $vfd,
+        private ReferralRewardService $referrals,
+        private CustomerRiskScoringService $risk,
+    ) {}
 
-    public function __construct(private BankSimulatorService $bankSimulator) {}
-
-    /**
-     * Step 1a — validate the NIN against the (simulated) provider, then send
-     * an OTP to the phone number linked to that NIN. Does NOT finalize
-     * verification yet — that happens in confirmNinOtp().
-     */
-    public function verifyNin(VerifyNinRequest $request)
+    // ─────────────────────────────────────────────────────────────────────
+    // Status
+    // ─────────────────────────────────────────────────────────────────────
+    public function status(Request $request)
     {
         $user = $request->user();
-        $nin = $request->validated()['nin'];
+        $bvnPending = !$user->bvn_verified_at && is_array(Cache::get($this->bvnKey($user->id)));
 
-        if ($user->nin_verified_at) {
+        $nextStep = match (true) {
+            !$user->bvn_verified_at => $bvnPending ? 'selfie' : 'bvn',
+            !$user->nin_verified_at => 'nin',
+            !$user->address_verified_at => 'address',
+            default => 'complete',
+        };
+
+        return response()->json([
+            'tier' => (int) $user->tier,
+            'next_step' => $nextStep,
+            'bvn_verified' => (bool) $user->bvn_verified_at,
+            'nin_verified' => (bool) $user->nin_verified_at,
+            'address_verified' => (bool) $user->address_verified_at,
+            'account' => $user->vfd_account_number ? [
+                'bank_name' => config('kyc.vfd_bank_name'),
+                'account_number' => $user->vfd_account_number,
+                'account_name' => $user->vfd_account_name,
+            ] : null,
+            'daily_limit' => (int) (config('kyc.daily_limits')[(int) $user->tier] ?? 0),
+            'verification_available' => $this->available(),
+        ]);
+    }
+
+    // ─────────────────────────────────────────────────────────────────────
+    // Tier 1, step 1: BVN
+    // ─────────────────────────────────────────────────────────────────────
+    public function verifyBvn(VerifyBvnRequest $request)
+    {
+        $this->ensureAvailable();
+
+        $user = $request->user();
+        $data = $request->validated();
+
+        if ($user->bvn_verified_at) {
+            throw ValidationException::withMessages(['bvn' => ['Your BVN is already verified.']]);
+        }
+
+        // One BVN, one SecureVest customer.
+        $bvnHash = IdentityMatch::hash($data['bvn']);
+
+        if (User::where('bvn_hash', $bvnHash)->where('id', '!=', $user->id)->exists()) {
+            $this->record($request, $user, 'bvn_lookup', 'failed', null, null, 'BVN already linked to another account');
+
             throw ValidationException::withMessages([
-                'nin' => ['Your NIN is already verified.'],
+                'bvn' => ['This BVN is already linked to another SecureVest account. Please contact support if this is wrong.'],
             ]);
         }
 
-        // Resend cooldown — if an OTP for this exact flow was already sent
-        // recently, don't hit the (simulated) NIN provider again needlessly.
-        if (
-            $user->otp_purpose === 'nin_phone_verification' &&
-            $user->otp_expires_at &&
-            $user->otp_expires_at->subMinutes(self::NIN_OTP_EXPIRY_MINUTES)
-                ->diffInSeconds(now()) < self::NIN_OTP_RESEND_COOLDOWN_SECONDS
-        ) {
-            $wait = self::NIN_OTP_RESEND_COOLDOWN_SECONDS -
-                $user->otp_expires_at->subMinutes(self::NIN_OTP_EXPIRY_MINUTES)->diffInSeconds(now());
+        $lookup = $this->vfd->getClientByBvn($data['bvn']);
+
+        if (!$lookup['success']) {
+            $unreachable = empty($lookup['code']);
+            $this->record($request, $user, 'bvn_lookup', $unreachable ? 'error' : 'failed', $lookup['code'] ?? null, null, $lookup['message'] ?? null);
+
+            if ($unreachable) {
+                abort(503, 'We could not check your BVN right now. Please try again in a few minutes.');
+            }
 
             throw ValidationException::withMessages([
-                'nin' => ["Please wait {$wait} seconds before requesting another code."],
+                'bvn' => ['We could not verify this BVN. Please check the number and try again.'],
             ]);
         }
 
-        // Simulate a real NIN/NIMC lookup provider call.
-        usleep(random_int(300_000, 600_000));
+        // Date of birth must match exactly.
+        $recordDob = IdentityMatch::parseDate($lookup['date_of_birth']);
 
-        if (random_int(1, 100) <= 2) {
-            $this->logFailure($request, $user, 'nin_verification_failed', 'Simulated NIN provider error');
+        if (!$recordDob || $recordDob !== $data['date_of_birth']) {
+            $this->record($request, $user, 'bvn_lookup', 'failed', '00', null, 'Date of birth does not match BVN record');
+
             throw ValidationException::withMessages([
-                'nin' => ['We could not verify this NIN right now. Please try again.'],
+                'date_of_birth' => ['This date of birth does not match your BVN record.'],
             ]);
         }
 
-        // Simulated provider returns the phone number linked to this NIN,
-        // and the OTP is sent there — mirroring how NIMC/most real NIN
-        // verification providers require phone-based OTP consent.
-        $linkedPhone = $user->phone_number ?? '080XXXXXXXX';
-
-        $code = (string) random_int(100000, 999999);
-
-        // Stash the submitted NIN in cache until OTP confirms it — the
-        // `nin` column itself is only written once verification is final.
-        cache()->put(
-            "pending_nin_{$user->id}",
-            $nin,
-            now()->addMinutes(self::NIN_OTP_EXPIRY_MINUTES)
+        // Name must match the BVN record closely.
+        $nameScore = IdentityMatch::nameScore(
+            $data['first_name'], $data['last_name'],
+            $lookup['first_name'], $lookup['middle_name'], $lookup['last_name'],
         );
 
-        $user->forceFill([
-            'otp_code' => Hash::make($code),
-            'otp_expires_at' => now()->addMinutes(self::NIN_OTP_EXPIRY_MINUTES),
-            'otp_purpose' => 'nin_phone_verification',
-            'otp_attempts' => 0,
-        ])->save();
+        if ($nameScore < (float) config('kyc.name_match_threshold')) {
+            $this->record($request, $user, 'bvn_lookup', 'failed', '00', $nameScore, 'Name does not match BVN record');
 
-        // TODO: replace with a real SMS provider call (Termii, Africa's
-        // Talking, Twilio, etc.). For now, simulated — log it so you can
-        // read the code during testing instead of receiving a real SMS.
-        Log::info("[SIMULATED SMS] OTP for NIN verification (user {$user->id}): {$code}");
+            throw ValidationException::withMessages([
+                'first_name' => ['The name you entered does not match your BVN record. Enter it exactly as it appears on your BVN.'],
+            ]);
+        }
 
-        // Testing convenience only: since SMS is simulated, also email the
-        // code so testers can actually receive it without server access.
-        // Remove this once a real SMS provider is wired in — the phone-OTP
-        // UX (masked phone shown below) is the intended real behavior.
+        // Hold the confirmed identity for the selfie step. The BVN is
+        // encrypted even here, so it never sits in plain text in Redis.
+        Cache::put($this->bvnKey($user->id), [
+            'bvn' => Crypt::encryptString($data['bvn']),
+            'bvn_hash' => $bvnHash,
+            'first_name' => $lookup['first_name'],
+            'middle_name' => $lookup['middle_name'],
+            'last_name' => $lookup['last_name'],
+            'date_of_birth' => $recordDob,
+            'gender' => $lookup['gender'],
+            'name_score' => $nameScore,
+        ], now()->addMinutes((int) config('kyc.pending_minutes')));
+
+        Cache::forget($this->faceKey($user->id));
+
+        $this->record($request, $user, 'bvn_lookup', 'passed', '00', $nameScore, 'BVN, date of birth and name matched');
+
+        ActivityLogger::log(
+            userId: $user->id,
+            action: 'kyc_bvn_confirmed',
+            description: 'BVN confirmed with VFD (name and date of birth matched)',
+            request: $request,
+        );
+
+        return response()->json([
+            'message' => 'BVN confirmed. Now take a selfie to finish.',
+            'next_step' => 'selfie',
+            'first_name' => $lookup['first_name'],
+            'last_name' => $lookup['last_name'],
+            'expires_in' => (int) config('kyc.pending_minutes') * 60,
+        ]);
+    }
+
+    // ─────────────────────────────────────────────────────────────────────
+    // Tier 1, step 2: selfie -> liveness -> face match -> VFD account
+    // ─────────────────────────────────────────────────────────────────────
+    public function verifySelfie(VerifySelfieRequest $request)
+    {
+        $this->ensureAvailable();
+
+        $user = $request->user();
+
+        if ($user->bvn_verified_at) {
+            throw ValidationException::withMessages(['selfie' => ['Your identity is already verified.']]);
+        }
+
+        $pending = Cache::get($this->bvnKey($user->id));
+
+        if (!is_array($pending)) {
+            throw ValidationException::withMessages([
+                'selfie' => ['Your BVN step has expired. Please enter your BVN again.'],
+            ]);
+        }
+
+        $lock = Cache::lock('kyc:' . $user->id, 180);
+
+        if (!$lock->get()) {
+            abort(429, 'Your verification is already being processed. Please wait.');
+        }
+
         try {
-            Mail::to($user->email)->send(new OtpMail($code, 'nin_phone_verification'));
+            $bvn = Crypt::decryptString($pending['bvn']);
+            $face = Cache::get($this->faceKey($user->id));
+
+            // ── Liveness and face match (skipped on a retry after they passed) ──
+            if (!is_array($face)) {
+                $attemptsKey = 'kyc_selfie_attempts:' . $user->id;
+                $attempts = (int) Cache::get($attemptsKey, 0);
+
+                if ($attempts >= (int) config('kyc.selfie_attempts_per_hour')) {
+                    throw ValidationException::withMessages([
+                        'selfie' => ['Too many attempts. Please try again in an hour.'],
+                    ]);
+                }
+
+                Cache::put($attemptsKey, $attempts + 1, now()->addHour());
+
+                $image = $request->imageBase64();
+
+                $liveness = $this->vfd->checkLiveness($image);
+
+                if (!$liveness['success']) {
+                    $this->record($request, $user, 'liveness', 'error', $liveness['code'] ?? null, null, $liveness['message'] ?? null);
+
+                    // A VFD code means VFD read the image and refused it (usually quality).
+                    if (!empty($liveness['code'])) {
+                        throw ValidationException::withMessages([
+                            'selfie' => ['We could not use this photo. Retake it facing the camera in good, even light, with your whole face in the frame.'],
+                        ]);
+                    }
+
+                    abort(503, 'We could not check your selfie right now. Please try again in a few minutes.');
+                }
+
+                if ($liveness['probability'] <= (float) config('kyc.liveness_threshold')) {
+                    $this->record($request, $user, 'liveness', 'failed', '00', $liveness['probability'], 'Not confirmed as a live photo', [
+                        'quality' => $liveness['quality'],
+                    ]);
+
+                    throw ValidationException::withMessages([
+                        'selfie' => ['We could not confirm this is a live photo. Retake the selfie yourself, facing the camera in good, even light, without sunglasses.'],
+                    ]);
+                }
+
+                $this->record($request, $user, 'liveness', 'passed', '00', $liveness['probability'], null, ['quality' => $liveness['quality']]);
+
+                $match = $this->vfd->matchImage($image, $bvn);
+
+                if (!$match['success']) {
+                    $this->record($request, $user, 'face_match', 'error', $match['code'] ?? null, null, $match['message'] ?? null);
+                    abort(503, 'We could not check your selfie right now. Please try again in a few minutes.');
+                }
+
+                if (!$match['is_match']) {
+                    $this->record($request, $user, 'face_match', 'failed', '00', $match['similarity_score'], 'Selfie does not match BVN photo');
+
+                    throw ValidationException::withMessages([
+                        'selfie' => ['Your selfie does not match the photo on your BVN. Retake it in good light, looking straight at the camera.'],
+                    ]);
+                }
+
+                $this->record($request, $user, 'face_match', 'passed', '00', $match['similarity_score']);
+
+                $face = ['liveness' => $liveness['probability'], 'similarity' => $match['similarity_score']];
+                Cache::put($this->faceKey($user->id), $face, now()->addMinutes((int) config('kyc.pending_minutes')));
+            }
+
+            // ── Open the VFD account ──────────────────────────────────────
+            $account = $this->vfd->createIndividualAccount($bvn, $pending['date_of_birth']);
+
+            if (!$account['success']) {
+                $this->record($request, $user, 'account_creation', empty($account['code']) ? 'error' : 'failed', $account['code'] ?? null, null, $account['message'] ?? null);
+
+                Log::error('KYC: identity verified but VFD account creation failed', [
+                    'user_id' => $user->id,
+                    'code' => $account['code'] ?? null,
+                    'message' => $account['message'] ?? null,
+                ]);
+
+                return response()->json([
+                    'message' => 'Your identity is confirmed, but we could not open your account yet. Please tap Try again.',
+                    'retry' => true,
+                ], 502);
+            }
+
+            DB::transaction(function () use ($user, $pending, $bvn, $account) {
+                $locked = User::whereKey($user->id)->lockForUpdate()->firstOrFail();
+
+                $locked->forceFill([
+                    'first_name' => $this->properCase($pending['first_name']) ?: $locked->first_name,
+                    'last_name' => $this->properCase($pending['last_name']) ?: $locked->last_name,
+                    'date_of_birth' => $pending['date_of_birth'],
+                    'gender' => $pending['gender'] ?: $locked->gender,
+                    'bvn' => $bvn,
+                    'bvn_hash' => $pending['bvn_hash'],
+                    'bvn_verified_at' => now(),
+                    'tier' => max((int) $locked->tier, 1),
+                    'vfd_account_number' => $account['account_number'],
+                    'vfd_account_name' => $account['account_name'] ?: trim($pending['first_name'] . ' ' . $pending['last_name']),
+                    'vfd_account_created_at' => now(),
+                ])->save();
+
+                VirtualAccount::updateOrCreate(
+                    ['user_id' => $locked->id, 'bank_code' => config('kyc.vfd_nip_code')],
+                    [
+                        'bank_name' => config('kyc.vfd_bank_name'),
+                        'account_number' => $account['account_number'],
+                        'account_name' => $locked->vfd_account_name,
+                        'provider' => 'vfd',
+                        'provider_reference' => null,
+                        'provider_response' => ['was_duplicate' => $account['was_duplicate']],
+                        'status' => 'active',
+                        'failure_reason' => null,
+                    ],
+                );
+            });
+
+            $this->record($request, $user, 'account_creation', 'passed', '00', null, null, [
+                'account_last4' => substr($account['account_number'], -4),
+                'was_duplicate' => $account['was_duplicate'],
+            ]);
+
+            Cache::forget($this->bvnKey($user->id));
+            Cache::forget($this->faceKey($user->id));
+            Cache::forget('kyc_selfie_attempts:' . $user->id);
+        } finally {
+            $lock->release();
+        }
+
+        $user->refresh();
+
+        ActivityLogger::log(
+            userId: $user->id,
+            action: 'kyc_tier1_completed',
+            description: 'Tier 1 completed: BVN, liveness and face match passed; VFD account opened',
+            request: $request,
+            metadata: ['liveness' => $face['liveness'] ?? null, 'similarity' => $face['similarity'] ?? null],
+        );
+
+        // Referral reward is paid when the referred customer completes Tier 1.
+        try {
+            $this->referrals->handleKycCompleted($user);
         } catch (\Throwable $e) {
             report($e);
         }
 
-        ActivityLogger::log(
-            userId: $user->id,
-            action: 'nin_otp_sent',
-            description: 'NIN validated; OTP sent to linked phone number (simulated)',
-            request: $request,
-        );
+        // Verified identity changes the customer's AML risk score.
+        try {
+            $this->risk->assess($user);
+        } catch (\Throwable $e) {
+            report($e);
+        }
 
         return response()->json([
-            'message' => 'A verification code has been sent to your registered phone number.',
-            'phone_hint' => $this->maskPhone($linkedPhone),
+            'message' => 'Your identity is verified and your SecureVest account is ready.',
+            'tier' => (int) $user->tier,
+            'next_step' => 'nin',
+            'account' => [
+                'bank_name' => config('kyc.vfd_bank_name'),
+                'account_number' => $user->vfd_account_number,
+                'account_name' => $user->vfd_account_name,
+            ],
         ]);
     }
 
-    /**
-     * Step 1b — confirm the OTP sent in verifyNin(). Only on success does
-     * this actually persist the NIN and bump the user to Tier 1.
-     */
-    public function confirmNinOtp(VerifyNinOtpRequest $request)
+    // ─────────────────────────────────────────────────────────────────────
+    // Tier 2 and 3: built in the next piece
+    // ─────────────────────────────────────────────────────────────────────
+    public function verifyNin(Request $request)
     {
-        $user = $request->user();
-        $code = $request->validated()['code'];
-
-        if (
-            !$user->otp_code ||
-            $user->otp_purpose !== 'nin_phone_verification' ||
-            !$user->otp_expires_at
-        ) {
-            throw ValidationException::withMessages([
-                'code' => ['No pending NIN verification found. Please start again.'],
-            ]);
+        if (!$request->user()->bvn_verified_at) {
+            throw ValidationException::withMessages(['nin' => ['Please verify your BVN first.']]);
         }
 
-        if ($user->otp_attempts >= self::NIN_OTP_MAX_ATTEMPTS) {
-            throw ValidationException::withMessages([
-                'code' => ['Too many attempts. Please request a new code.'],
-            ]);
-        }
-
-        if ($user->otp_expires_at->isPast()) {
-            throw ValidationException::withMessages([
-                'code' => ['This code has expired. Please request a new one.'],
-            ]);
-        }
-
-        if (!Hash::check($code, $user->otp_code)) {
-            $user->increment('otp_attempts');
-            throw ValidationException::withMessages([
-                'code' => ['Incorrect code.'],
-            ]);
-        }
-
-        $pendingNin = cache()->get("pending_nin_{$user->id}");
-
-        if (!$pendingNin) {
-            throw ValidationException::withMessages([
-                'code' => ['Your verification session expired. Please start again.'],
-            ]);
-        }
-
-        $ninProviderData = $this->simulateNinProviderIdentity($pendingNin, $user);
-
-        $user->forceFill([
-            'nin' => $pendingNin,
-            'nin_verified_at' => now(),
-            'first_name' => $ninProviderData['first_name'],
-            'last_name' => $ninProviderData['last_name'],
-            'tier' => max($user->tier, 1),
-            'otp_code' => null,
-            'otp_expires_at' => null,
-            'otp_purpose' => null,
-            'otp_attempts' => 0,
-        ])->save();
-
-        cache()->forget("pending_nin_{$user->id}");
-
-        ActivityLogger::log(
-            userId: $user->id,
-            action: 'nin_verified',
-            description: 'NIN OTP confirmed; tier upgraded to 1',
-            request: $request,
-            metadata: ['first_name' => $ninProviderData['first_name'], 'last_name' => $ninProviderData['last_name']],
-        );
-
-        // Account provisioning happens here
-        ProvisionVirtualAccountsJob::dispatch($user->id);
-
-        ActivityLogger::log(
-            userId: $user->id,
-            action: 'virtual_accounts_provisioning_queued',
-            description: 'Virtual account provisioning job dispatched',
-            request: $request,
-        );
-
-        return response()->json([
-            'message' => 'NIN verified successfully. Your accounts are being set up.',
-            'tier' => $user->tier,
-            'full_name' => trim($ninProviderData['first_name'] . ' ' . $ninProviderData['last_name']),
-        ]);
+        abort(503, 'NIN verification will be available shortly.');
     }
 
-    /**
-     * Simulates a NIN/NIMC lookup provider returning the full legal name
-     * tied to this NIN. Real integration: replace entirely with the actual
-     * provider response — never generate a name locally in production.
-     */
-    private function simulateNinProviderIdentity(string $nin, $user): array
+    public function confirmNinOtp(Request $request)
     {
-        // If the user already has a name on file (e.g. from an earlier step),
-        // keep it rather than overwriting with a fake generated one — this
-        // only fires for genuinely new/unnamed users in the simulation.
-        if ($user->first_name && $user->last_name) {
-            return ['first_name' => $user->first_name, 'last_name' => $user->last_name];
-        }
-
-        $firstNames = ['Oluwaseun', 'Chidinma', 'Ibrahim', 'Adaeze', 'Emeka', 'Folake', 'Kunle', 'Ngozi', 'Tunde', 'Amina'];
-        $lastNames = ['Okafor', 'Adeyemi', 'Balogun', 'Eze', 'Yusuf', 'Nwosu', 'Bello', 'Ogunleye', 'Abubakar', 'Chukwu'];
-
-        // Deterministic per-NIN, so the same NIN always resolves to the same
-        // simulated name rather than changing on every retry.
-        $seed = crc32($nin);
-        mt_srand($seed);
-
-        return [
-            'first_name' => $firstNames[$seed % count($firstNames)],
-            'last_name' => $lastNames[($seed >> 4) % count($lastNames)],
-        ];
+        abort(410, 'This step is no longer used. Please update the SecureVest app.');
     }
 
-    public function verifyBvn(VerifyBvnRequest $request)
+    public function verifyAddress(Request $request)
     {
-        $user = $request->user();
-        $bvn = $request->validated()['bvn'];
-
-        if (!$user->nin_verified_at) {
-            throw ValidationException::withMessages([
-                'bvn' => ['Please verify your NIN before verifying your BVN.'],
-            ]);
+        if (!$request->user()->nin_verified_at) {
+            throw ValidationException::withMessages(['address_line' => ['Please verify your NIN first.']]);
         }
 
-        if ($user->bvn_verified_at) {
-            throw ValidationException::withMessages([
-                'bvn' => ['Your BVN is already verified.'],
-            ]);
-        }
-
-        usleep(random_int(400_000, 900_000));
-
-        if (random_int(1, 100) <= 2) {
-            $this->logFailure($request, $user, 'bvn_verification_failed', 'Simulated BVN provider error');
-            throw ValidationException::withMessages([
-                'bvn' => ['We could not verify this BVN right now. Please try again.'],
-            ]);
-        }
-
-        $user->forceFill([
-            'bvn' => $bvn,
-            'bvn_verified_at' => now(),
-            'tier' => max($user->tier, 2),
-        ])->save();
-
-        ActivityLogger::log(
-            userId: $user->id,
-            action: 'bvn_verified',
-            description: 'BVN verified successfully (simulated); tier upgraded to 2',
-            request: $request,
-        );
-
-        return response()->json([
-            'message' => 'BVN verified successfully.',
-            'tier' => $user->tier,
-        ]);
-    }
-
-    public function verifyAddress(VerifyAddressRequest $request)
-    {
-        $user = $request->user();
-        $data = $request->validated();
-
-        if (!$user->bvn_verified_at) {
-            throw ValidationException::withMessages([
-                'address_line' => ['Please verify your BVN before verifying your address.'],
-            ]);
-        }
-
-        if ($user->address_verified_at) {
-            throw ValidationException::withMessages([
-                'address_line' => ['Your address is already verified.'],
-            ]);
-        }
-
-        usleep(random_int(200_000, 400_000));
-
-        if (random_int(1, 100) <= 1) {
-            $this->logFailure($request, $user, 'address_verification_failed', 'Simulated address provider error');
-            throw ValidationException::withMessages([
-                'address_line' => ['We could not verify this address right now. Please try again.'],
-            ]);
-        }
-
-        $user->forceFill([
-            'address_line' => $data['address_line'],
-            'city' => $data['city'],
-            'state' => $data['state'],
-            'address_verified_at' => now(),
-            'tier' => max($user->tier, 3),
-        ])->save();
-
-        ActivityLogger::log(
-            userId: $user->id,
-            action: 'address_verified',
-            description: 'Address verified successfully (simulated); tier upgraded to 3',
-            request: $request,
-        );
-
-        return response()->json([
-            'message' => 'Address verified successfully.',
-            'tier' => $user->tier,
-        ]);
+        abort(503, 'Address verification will be available shortly.');
     }
 
     public function accounts(Request $request)
     {
         $accounts = $request->user()->virtualAccounts()->where('status', 'active')->get();
+
         return response()->json(['accounts' => $accounts]);
     }
 
-    private function maskPhone(string $phone): string
+    // ─────────────────────────────────────────────────────────────────────
+    // Helpers
+    // ─────────────────────────────────────────────────────────────────────
+    private function available(): bool
     {
-        if (strlen($phone) < 7) return $phone;
-        return substr($phone, 0, 3) . str_repeat('*', strlen($phone) - 6) . substr($phone, -3);
+        return (bool) config('vfd.enabled') && $this->vfd->kycConfigured();
     }
 
-    private function logFailure(Request $request, $user, string $action, string $reason): void
+    private function ensureAvailable(): void
     {
-        ActivityLogger::log(userId: $user->id, action: $action, description: $reason, request: $request);
+        if (!$this->available()) {
+            abort(503, 'Identity verification is temporarily unavailable. Please try again later.');
+        }
+    }
+
+    private function bvnKey(int $userId): string
+    {
+        return 'kyc_bvn_pending:' . $userId;
+    }
+
+    private function faceKey(int $userId): string
+    {
+        return 'kyc_face_passed:' . $userId;
+    }
+
+    private function properCase(?string $name): ?string
+    {
+        return $name ? mb_convert_case(trim($name), MB_CASE_TITLE) : null;
+    }
+
+    private function record(Request $request, User $user, string $step, string $outcome, ?string $code = null, ?float $score = null, ?string $message = null, array $meta = []): void
+    {
+        try {
+            KycVerification::create([
+                'user_id' => $user->id,
+                'step' => $step,
+                'outcome' => $outcome,
+                'provider' => 'vfd',
+                'provider_code' => $code,
+                'score' => $score,
+                'message' => $message ? mb_substr($message, 0, 255) : null,
+                'meta' => $meta ?: null,
+                'ip_address' => $request->ip(),
+            ]);
+        } catch (\Throwable $e) {
+            report($e);
+        }
     }
 }
