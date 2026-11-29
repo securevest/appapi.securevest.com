@@ -1,0 +1,515 @@
+===== app/Http/Controllers/Admin/AdminManagementController.php
+<?php
+
+namespace App\Http\Controllers\Admin;
+
+use App\Http\Controllers\Controller;
+use App\Models\Admin;
+use Illuminate\Http\Request;
+use Illuminate\Validation\Rule;
+use Illuminate\Validation\Rules\Password;
+use Illuminate\Validation\ValidationException;
+
+/**
+ * Super admin only. Creating and deactivating admins is recorded in
+ * admin_audit_logs by the LogAdminAction middleware (passwords redacted).
+ */
+class AdminManagementController extends Controller
+{
+    public function index()
+    {
+        return response()->json(['admins' => Admin::orderBy('name')->get()]);
+    }
+
+    public function store(Request $request)
+    {
+        // Normalise before validation so "Joy@X.com" and "joy@x.com"
+        // are treated as the same address by the unique check.
+        $request->merge([
+            'email' => strtolower(trim((string) $request->input('email'))),
+        ]);
+
+        $data = $request->validate([
+            'name' => ['required', 'string', 'max:255'],
+            'email' => ['required', 'email', 'max:255', 'unique:admins,email'],
+            'password' => ['required', 'string', Password::min(12)->mixedCase()->numbers()],
+            'role' => ['required', Rule::in(Admin::ROLES)],
+        ]);
+
+        $admin = Admin::create([
+            'name' => $data['name'],
+            'email' => $data['email'],
+            'password' => $data['password'], // hashed by the model's 'hashed' cast
+            'role' => $data['role'],
+        ]);
+
+        return response()->json(['message' => 'Admin created.', 'admin' => $admin], 201);
+    }
+
+    public function deactivate(Request $request, Admin $admin)
+    {
+        if ($request->user()->id === $admin->id) {
+            throw ValidationException::withMessages([
+                'admin' => ['You cannot deactivate your own account.'],
+            ]);
+        }
+
+        if (!$admin->is_active) {
+            throw ValidationException::withMessages([
+                'admin' => ['This admin is already deactivated.'],
+            ]);
+        }
+
+        $admin->forceFill(['is_active' => false])->save();
+        $admin->tokens()->delete();
+
+        return response()->json(['message' => 'Admin deactivated.']);
+    }
+}===== app/Http/Controllers/Admin/AdminPasswordController.php
+<?php
+
+namespace App\Http\Controllers\Admin;
+
+use App\Http\Controllers\Controller;
+use App\Mail\AdminSecurityMail;
+use App\Models\Admin;
+use App\Services\AdminAuditLogger;
+use App\Support\AdminPassword;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\Hash;
+use Illuminate\Support\Facades\Mail;
+use Illuminate\Support\Str;
+use Illuminate\Validation\ValidationException;
+
+/**
+ * Admin password reset, change and forced reset.
+ *
+ * Codes: 6 digits, 15 minutes, 5 wrong tries, one use. Only a hash of the
+ * code is stored, in the cache, never in the database.
+ */
+class AdminPasswordController extends Controller
+{
+    private const CODE_TTL_SECONDS = 900;
+    private const MAX_ATTEMPTS = 5;
+    private const RESEND_COOLDOWN_SECONDS = 60;
+
+    // ─────────────────────────────────────────────────────────────────────
+    // Forgot password (not signed in)
+    // ─────────────────────────────────────────────────────────────────────
+    public function forgot(Request $request)
+    {
+        $data = $request->validate(['email' => ['required', 'email', 'max:255']]);
+        $email = strtolower(trim($data['email']));
+
+        // Same answer whatever happens, so this can't be used to find admin emails.
+        $answer = response()->json([
+            'message' => 'If that email belongs to an admin, we have sent a reset code. It expires in 15 minutes.',
+        ]);
+
+        $admin = Admin::where('email', $email)->first();
+
+        if (!$admin || !$admin->is_active) {
+            AdminAuditLogger::log($request, 'admin_password_reset_refused', $admin, $email, statusCode: 200, metadata: [
+                'reason' => $admin ? 'inactive_admin' : 'unknown_email',
+            ]);
+
+            return $answer;
+        }
+
+        $key = $this->resetKey($email);
+        $existing = Cache::get($key);
+
+        if (is_array($existing) && ($existing['issued_at'] ?? 0) > now()->getTimestamp() - self::RESEND_COOLDOWN_SECONDS) {
+            return $answer;
+        }
+
+        $code = $this->issueCode($key, $admin);
+
+        $this->mail($admin, 'SecureVest admin password reset code', [
+            'Use this code to reset your SecureVest admin password. It expires in 15 minutes.',
+            'If you did not ask for this, ignore this email and tell a super admin.',
+        ], $code);
+
+        AdminAuditLogger::log($request, 'admin_password_reset_requested', $admin);
+
+        return $answer;
+    }
+
+    public function reset(Request $request)
+    {
+        $data = $request->validate([
+            'email' => ['required', 'email', 'max:255'],
+            'code' => ['required', 'digits:6'],
+            'password' => ['required', 'string', 'confirmed', AdminPassword::rule()],
+        ]);
+
+        $key = $this->resetKey(strtolower(trim($data['email'])));
+        $admin = $this->checkCode($request, $key, $data['code'], 'admin_password_reset');
+
+        $this->setPassword($request, $admin, $data['password'], 'admin_password_reset');
+        Cache::forget($key);
+
+        return response()->json(['message' => 'Your password has been reset. Sign in with your new password.']);
+    }
+
+    // ─────────────────────────────────────────────────────────────────────
+    // Change password (signed in)
+    // ─────────────────────────────────────────────────────────────────────
+    public function requestChange(Request $request)
+    {
+        $data = $request->validate(['current_password' => ['required', 'string']]);
+        $admin = $request->user();
+
+        if (!Hash::check($data['current_password'], $admin->password)) {
+            AdminAuditLogger::log($request, 'admin_password_change_wrong_current', $admin, statusCode: 422);
+
+            throw ValidationException::withMessages([
+                'current_password' => ['Your current password is incorrect.'],
+            ]);
+        }
+
+        $changeToken = Str::random(64);
+        $code = $this->issueCode($this->changeKey($changeToken), $admin);
+
+        $this->mail($admin, 'SecureVest admin password change code', [
+            'Use this code to confirm your new SecureVest admin password. It expires in 15 minutes.',
+            'If you did not start this, change your password now and tell a super admin.',
+        ], $code);
+
+        return response()->json([
+            'message' => 'We have sent a code to your email.',
+            'change_token' => $changeToken,
+            'expires_in' => self::CODE_TTL_SECONDS,
+        ]);
+    }
+
+    public function change(Request $request)
+    {
+        $data = $request->validate([
+            'change_token' => ['required', 'string', 'size:64'],
+            'code' => ['required', 'digits:6'],
+            'password' => ['required', 'string', 'confirmed', AdminPassword::rule()],
+        ]);
+
+        $key = $this->changeKey($data['change_token']);
+        $admin = $this->checkCode($request, $key, $data['code'], 'admin_password_change');
+
+        if ((int) $admin->id !== (int) $request->user()->id) {
+            throw ValidationException::withMessages(['code' => ['This code is not for your account.']]);
+        }
+
+        $this->setPassword($request, $admin, $data['password'], 'admin_password_change', $request->user()->currentAccessToken()?->id);
+        Cache::forget($key);
+
+        return response()->json(['message' => 'Password changed. Your other sessions have been signed out.']);
+    }
+
+    // ─────────────────────────────────────────────────────────────────────
+    // Forced reset (super admin)
+    // ─────────────────────────────────────────────────────────────────────
+    public function forceReset(Request $request, Admin $admin)
+    {
+        if ((int) $admin->id === (int) $request->user()->id) {
+            throw ValidationException::withMessages(['admin' => ['Use Change password for your own account.']]);
+        }
+
+        if (!$admin->is_active) {
+            throw ValidationException::withMessages(['admin' => ['This admin is deactivated.']]);
+        }
+
+        $admin->forceFill(['must_change_password' => true])->save();
+        $admin->tokens()->delete();
+
+        $this->mail($admin, 'SecureVest admin: set a new password', [
+            'A super admin has asked you to set a new password, and you have been signed out.',
+            'On the admin sign-in page, choose "Forgot password" and follow the steps.',
+        ]);
+
+        return response()->json(['message' => "{$admin->name} has been signed out and must set a new password."]);
+    }
+
+    // ─────────────────────────────────────────────────────────────────────
+    // Helpers
+    // ─────────────────────────────────────────────────────────────────────
+    private function issueCode(string $key, Admin $admin): string
+    {
+        $code = (string) random_int(100000, 999999);
+
+        Cache::put($key, [
+            'admin_id' => $admin->id,
+            'code_hash' => hash('sha256', $code),
+            'attempts' => 0,
+            'issued_at' => now()->getTimestamp(),
+            'expires_at' => now()->getTimestamp() + self::CODE_TTL_SECONDS,
+        ], self::CODE_TTL_SECONDS);
+
+        return $code;
+    }
+
+    private function checkCode(Request $request, string $key, string $code, string $action): Admin
+    {
+        $challenge = Cache::get($key);
+
+        if (!is_array($challenge) || ($challenge['expires_at'] ?? 0) < now()->getTimestamp()) {
+            Cache::forget($key);
+
+            throw ValidationException::withMessages(['code' => ['This code has expired. Please request a new one.']]);
+        }
+
+        if (!hash_equals($challenge['code_hash'], hash('sha256', $code))) {
+            $challenge['attempts']++;
+            $admin = Admin::find($challenge['admin_id']);
+
+            if ($challenge['attempts'] >= self::MAX_ATTEMPTS) {
+                Cache::forget($key);
+                AdminAuditLogger::log($request, "{$action}_code_locked", $admin, statusCode: 422);
+
+                throw ValidationException::withMessages(['code' => ['Too many incorrect codes. Please request a new one.']]);
+            }
+
+            Cache::put($key, $challenge, max(1, $challenge['expires_at'] - now()->getTimestamp()));
+            AdminAuditLogger::log($request, "{$action}_code_failed", $admin, statusCode: 422, metadata: ['attempts' => $challenge['attempts']]);
+
+            $left = self::MAX_ATTEMPTS - $challenge['attempts'];
+
+            throw ValidationException::withMessages(['code' => ["Incorrect code. {$left} attempt" . ($left === 1 ? '' : 's') . ' left.']]);
+        }
+
+        $admin = Admin::find($challenge['admin_id']);
+
+        if (!$admin || !$admin->is_active) {
+            Cache::forget($key);
+
+            throw ValidationException::withMessages(['code' => ['This admin account is not available.']]);
+        }
+
+        return $admin;
+    }
+
+    private function setPassword(Request $request, Admin $admin, string $password, string $action, ?int $keepTokenId = null): void
+    {
+        if (Hash::check($password, $admin->password)) {
+            throw ValidationException::withMessages(['password' => ['Choose a password different from your current one.']]);
+        }
+
+        $admin->forceFill([
+            'password' => $password, // hashed by the model
+            'password_changed_at' => now(),
+            'must_change_password' => false,
+        ])->save();
+
+        $tokens = $admin->tokens();
+
+        if ($keepTokenId) {
+            $tokens->where('id', '!=', $keepTokenId);
+        }
+
+        $tokens->delete();
+
+        AdminAuditLogger::log($request, $action, $admin);
+
+        $this->mail($admin, 'Your SecureVest admin password was changed', [
+            'Your SecureVest admin password was changed on ' . now()->format('j M Y, H:i') . ' (WAT).',
+            'If this was not you, contact a super admin immediately.',
+        ]);
+    }
+
+    private function mail(Admin $admin, string $subject, array $lines, ?string $code = null): void
+    {
+        try {
+            Mail::to($admin->email)->send(new AdminSecurityMail($subject, $lines, $code));
+        } catch (\Throwable $e) {
+            report($e);
+        }
+    }
+
+    private function resetKey(string $email): string
+    {
+        return 'admin_pw_reset:' . hash('sha256', $email);
+    }
+
+    private function changeKey(string $token): string
+    {
+        return 'admin_pw_change:' . hash('sha256', $token);
+    }
+}===== app/Http/Controllers/Admin/AdminMfaController.php
+<?php
+
+namespace App\Http\Controllers\Admin;
+
+use App\Http\Controllers\Controller;
+use App\Mail\AdminSecurityMail;
+use App\Models\Admin;
+use App\Services\AdminMfa;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Mail;
+use Illuminate\Validation\ValidationException;
+
+class AdminMfaController extends Controller
+{
+    public function __construct(private AdminMfa $mfa) {}
+
+    /** GET admin/mfa/status (own account) */
+    public function status(Request $request)
+    {
+        $admin = $request->user();
+
+        return response()->json([
+            'enabled' => (bool) $admin->totp_enabled_at,
+            'enabled_at' => $admin->totp_enabled_at,
+            'backup_codes_remaining' => $this->mfa->backupCodesRemaining($admin),
+        ]);
+    }
+
+    /** POST admin/mfa/backup-codes {code}: new set, needs a current authenticator code. */
+    public function regenerateBackupCodes(Request $request)
+    {
+        $data = $request->validate(['code' => ['required', 'string', 'max:10']]);
+        $admin = $request->user();
+
+        if (!$admin->totp_enabled_at) {
+            throw ValidationException::withMessages(['code' => ['Set up your authenticator app first.']]);
+        }
+
+        if ($this->mfa->verify($admin, $data['code']) !== 'totp') {
+            throw ValidationException::withMessages(['code' => ['Enter a current code from your authenticator app.']]);
+        }
+
+        $codes = $this->mfa->issueBackupCodes($admin->fresh());
+
+        $this->mail($admin, 'New SecureVest admin backup codes', [
+            'A new set of backup codes was created for your SecureVest admin account. Your old codes no longer work.',
+            'If this was not you, tell a super admin immediately.',
+        ]);
+
+        return response()->json(['backup_codes' => $codes]);
+    }
+
+    /** POST admin/admins/{admin}/reset-mfa (super admin): for a lost phone. */
+    public function reset(Request $request, Admin $admin)
+    {
+        if ((int) $admin->id === (int) $request->user()->id) {
+            throw ValidationException::withMessages(['admin' => ['Ask another super admin to reset your authenticator.']]);
+        }
+
+        $admin->forceFill([
+            'totp_secret' => null,
+            'totp_enabled_at' => null,
+            'totp_last_used_step' => null,
+            'totp_backup_codes' => null,
+        ])->save();
+
+        $admin->tokens()->delete();
+
+        $this->mail($admin, 'Your SecureVest admin authenticator was reset', [
+            'A super admin has reset the authenticator app on your SecureVest admin account, and you have been signed out.',
+            'At your next sign-in you will receive an email code, then set up your authenticator app again.',
+            'If you did not ask for this, tell a super admin immediately.',
+        ]);
+
+        return response()->json(['message' => "{$admin->name}'s authenticator was reset. They will set it up again at their next sign-in."]);
+    }
+
+    private function mail(Admin $admin, string $subject, array $lines): void
+    {
+        try {
+            Mail::to($admin->email)->send(new AdminSecurityMail($subject, $lines));
+        } catch (\Throwable $e) {
+            report($e);
+        }
+    }
+}===== app/Models/Admin.php
+<?php
+
+namespace App\Models;
+
+use Illuminate\Database\Eloquent\Casts\Attribute;
+use Illuminate\Foundation\Auth\User as Authenticatable;
+use Illuminate\Notifications\Notifiable;
+use Laravel\Sanctum\HasApiTokens;
+
+/**
+ * @property int $id
+ * @property string $name
+ * @property string $email
+ * @property string $password
+ * @property string $role
+ * @property \Illuminate\Support\Carbon|null $last_login_at
+ * @property bool $is_active
+ * @property bool $must_change_password
+ * @property \Illuminate\Support\Carbon|null $password_changed_at
+ * @property string|null $totp_secret
+ * @property \Illuminate\Support\Carbon|null $totp_enabled_at
+ * @property int|null $totp_last_used_step
+ * @property array|null $totp_backup_codes
+ * @property-read bool $mfa_enabled
+ * @property \Illuminate\Support\Carbon|null $email_verified_at
+ * @property string|null $remember_token
+ * @property \Illuminate\Support\Carbon|null $created_at
+ * @property \Illuminate\Support\Carbon|null $updated_at
+ * @property-read \Illuminate\Database\Eloquent\Collection<int, \Laravel\Sanctum\PersonalAccessToken> $tokens
+ * @mixin \Eloquent
+ */
+class Admin extends Authenticatable
+{
+    use HasApiTokens, Notifiable;
+
+    /**
+     * super_admin  admin accounts and access; everything else
+     * finance      savings, rates, fees, referral amount, bill prices, reconciliation (CFO)
+     * compliance   AML alerts, risk, screening, audit log (MLCO)
+     * support      customer look-up, suspend for fraud, card requests
+     */
+    public const ROLES = ['super_admin', 'finance', 'compliance', 'support'];
+
+    protected $fillable = ['name', 'email', 'password', 'role'];
+
+    protected $hidden = [
+        'password',
+        'remember_token',
+        'totp_secret',
+        'totp_last_used_step',
+        'totp_backup_codes',
+    ];
+
+    protected $appends = ['mfa_enabled'];
+
+    protected function casts(): array
+    {
+        return [
+            'email_verified_at' => 'datetime',
+            'last_login_at' => 'datetime',
+            'password_changed_at' => 'datetime',
+            'password' => 'hashed',
+            'is_active' => 'boolean',
+            'must_change_password' => 'boolean',
+            'totp_secret' => 'encrypted',
+            'totp_enabled_at' => 'datetime',
+            'totp_last_used_step' => 'integer',
+            'totp_backup_codes' => 'array',
+        ];
+    }
+
+    /**
+     * Emails are always stored lowercase, however they are entered
+     * (API, console, tinker), so sign-in always finds the account.
+     */
+    protected function email(): Attribute
+    {
+        return Attribute::make(
+            set: fn (?string $value) => $value === null ? null : strtolower(trim($value)),
+        );
+    }
+
+    protected function mfaEnabled(): Attribute
+    {
+        return Attribute::make(get: fn () => $this->totp_enabled_at !== null);
+    }
+
+    public function isSuperAdmin(): bool
+    {
+        return $this->role === 'super_admin';
+    }
+}===== src/lib/types.ts
+(not found)

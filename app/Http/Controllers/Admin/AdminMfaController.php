@@ -5,6 +5,7 @@ namespace App\Http\Controllers\Admin;
 use App\Http\Controllers\Controller;
 use App\Mail\AdminSecurityMail;
 use App\Models\Admin;
+use App\Services\AdminAuditLogger;
 use App\Services\AdminMfa;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Mail;
@@ -50,9 +51,11 @@ class AdminMfaController extends Controller
         return response()->json(['backup_codes' => $codes]);
     }
 
-    /** POST admin/admins/{admin}/reset-mfa (super admin): for a lost phone. */
+    /** POST admin/admins/{admin}/reset-mfa {reason} (super admin): for a lost phone. */
     public function reset(Request $request, Admin $admin)
     {
+        $data = $request->validate(['reason' => ['required', 'string', 'min:5', 'max:500']]);
+
         if ((int) $admin->id === (int) $request->user()->id) {
             throw ValidationException::withMessages(['admin' => ['Ask another super admin to reset your authenticator.']]);
         }
@@ -65,6 +68,11 @@ class AdminMfaController extends Controller
         ])->save();
 
         $admin->tokens()->delete();
+
+        AdminAuditLogger::log($request, 'admin_mfa_reset', $admin, metadata: [
+            'reset_by' => $request->user()->email,
+            'reason' => $data['reason'],
+        ]);
 
         $this->mail($admin, 'Your SecureVest admin authenticator was reset', [
             'A super admin has reset the authenticator app on your SecureVest admin account, and you have been signed out.',

@@ -142,6 +142,8 @@ class AdminPasswordController extends Controller
     // ─────────────────────────────────────────────────────────────────────
     public function forceReset(Request $request, Admin $admin)
     {
+        $data = $request->validate(['reason' => ['required', 'string', 'min:5', 'max:500']]);
+
         if ((int) $admin->id === (int) $request->user()->id) {
             throw ValidationException::withMessages(['admin' => ['Use Change password for your own account.']]);
         }
@@ -152,6 +154,11 @@ class AdminPasswordController extends Controller
 
         $admin->forceFill(['must_change_password' => true])->save();
         $admin->tokens()->delete();
+
+        AdminAuditLogger::log($request, 'admin_password_reset_forced', $admin, metadata: [
+            'forced_by' => $request->user()->email,
+            'reason' => $data['reason'],
+        ]);
 
         $this->mail($admin, 'SecureVest admin: set a new password', [
             'A super admin has asked you to set a new password, and you have been signed out.',
