@@ -17,10 +17,17 @@ return [
     // Minimum similarity (0-100) between the name the customer types and the BVN record.
     'name_match_threshold' => (float) env('KYC_NAME_MATCH_THRESHOLD', 80),
 
+    // Minimum similarity (0-100) between the name on the NIN record and the
+    // name already confirmed from the BVN.
+    'nin_name_match_threshold' => (float) env('KYC_NIN_NAME_MATCH_THRESHOLD', 80),
+
     // Paid VFD calls: cap selfie attempts per customer per hour.
     'selfie_attempts_per_hour' => (int) env('KYC_SELFIE_ATTEMPTS_PER_HOUR', 5),
 
-    // How long the BVN step stays valid before the selfie must be taken.
+    // Paid VFD calls: cap NIN lookups per customer per hour.
+    'nin_attempts_per_hour' => (int) env('KYC_NIN_ATTEMPTS_PER_HOUR', 5),
+
+    // How long a passed step stays valid before the next one must be finished.
     'pending_minutes' => 30,
 
     // Shown to customers so they can fund their account from any bank app.

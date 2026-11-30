@@ -3,6 +3,7 @@
 namespace App\Http\Controllers;
 
 use App\Http\Requests\Kyc\VerifyBvnRequest;
+use App\Http\Requests\Kyc\VerifyNinRequest;
 use App\Http\Requests\Kyc\VerifySelfieRequest;
 use App\Models\KycVerification;
 use App\Models\User;
@@ -24,13 +25,14 @@ use Illuminate\Validation\ValidationException;
  *
  *   Tier 1  POST kyc/verify-bvn     BVN + date of birth + name -> VFD BVN lookup
  *           POST kyc/verify-selfie  liveness -> face match vs BVN photo -> VFD account opened
- *   Tier 2  NIN                     (next piece)
+ *   Tier 2  POST kyc/verify-nin     VFD NIN lookup -> name (and date of birth) must match
+ *                                   the BVN identity -> VFD account upgraded -> Tier 2
  *   Tier 3  address + proof         (next piece)
  *
  *   GET kyc/status                  where the customer is, and what's next
  *
  * Every check is recorded in kyc_verifications. Selfies are never stored.
- * The full BVN is never logged and is encrypted even in the cache.
+ * The full BVN and NIN are never logged and are encrypted even in the cache.
  */
 class KycController extends Controller
 {
@@ -362,15 +364,197 @@ class KycController extends Controller
     }
 
     // ─────────────────────────────────────────────────────────────────────
-    // Tier 2 and 3: built in the next piece
+    // Tier 2: NIN -> match the BVN identity -> VFD upgrade
     // ─────────────────────────────────────────────────────────────────────
-    public function verifyNin(Request $request)
+    public function verifyNin(VerifyNinRequest $request)
     {
-        if (!$request->user()->bvn_verified_at) {
+        $user = $request->user();
+
+        if (!$user->bvn_verified_at) {
             throw ValidationException::withMessages(['nin' => ['Please verify your BVN first.']]);
         }
 
-        abort(503, 'NIN verification will be available shortly.');
+        if ($user->nin_verified_at) {
+            throw ValidationException::withMessages(['nin' => ['Your NIN is already verified.']]);
+        }
+
+        $this->ensureAvailable();
+
+        if (!$user->vfd_account_number) {
+            Log::error('KYC NIN: Tier 1 customer has no VFD account number', ['user_id' => $user->id]);
+            abort(409, 'Your account is still being set up. Please contact support.');
+        }
+
+        $nin = (string) $request->validated('nin');
+        $ninHash = IdentityMatch::hash($nin);
+
+        // One NIN, one SecureVest customer.
+        if (User::where('nin_hash', $ninHash)->where('id', '!=', $user->id)->exists()) {
+            $this->record($request, $user, 'nin_lookup', 'failed', null, null, 'NIN already linked to another account');
+
+            throw ValidationException::withMessages([
+                'nin' => ['This NIN is already linked to another SecureVest account. Please contact support if this is wrong.'],
+            ]);
+        }
+
+        $lock = Cache::lock('kyc:' . $user->id, 120);
+
+        if (!$lock->get()) {
+            abort(429, 'Your verification is already being processed. Please wait.');
+        }
+
+        try {
+            // A NIN that already matched (when only the VFD upgrade failed)
+            // is not looked up again: each lookup is a paid call.
+            $passed = Cache::get($this->ninKey($user->id));
+
+            if (!is_array($passed) || ($passed['nin_hash'] ?? null) !== $ninHash) {
+                $passed = $this->checkNin($request, $user, $nin, $ninHash);
+
+                Cache::put($this->ninKey($user->id), $passed, now()->addMinutes((int) config('kyc.pending_minutes')));
+            }
+
+            // ── Raise the VFD account to Tier 2 so VFD's limits match ours ──
+            $upgrade = $this->vfd->updateClient($user->vfd_account_number, ['nin' => $nin]);
+
+            if (!$upgrade['success']) {
+                $this->record($request, $user, 'account_upgrade', empty($upgrade['code']) ? 'error' : 'failed', $upgrade['code'] ?? null, null, $upgrade['message'] ?? null, ['tier' => 2]);
+
+                Log::error('KYC NIN: identity matched but VFD upgrade failed', [
+                    'user_id' => $user->id,
+                    'code' => $upgrade['code'] ?? null,
+                    'message' => $upgrade['message'] ?? null,
+                ]);
+
+                return response()->json([
+                    'message' => 'Your NIN is confirmed, but we could not upgrade your account yet. Please tap Try again.',
+                    'retry' => true,
+                ], 502);
+            }
+
+            $this->record($request, $user, 'account_upgrade', 'passed', '00', null, null, ['tier' => 2]);
+
+            DB::transaction(function () use ($user, $nin, $ninHash) {
+                $locked = User::whereKey($user->id)->lockForUpdate()->firstOrFail();
+
+                $locked->forceFill([
+                    'nin' => $nin,
+                    'nin_hash' => $ninHash,
+                    'nin_verified_at' => now(),
+                    'tier' => max((int) $locked->tier, 2),
+                ])->save();
+            });
+
+            Cache::forget($this->ninKey($user->id));
+            Cache::forget($this->ninAttemptsKey($user->id));
+        } finally {
+            $lock->release();
+        }
+
+        $user->refresh();
+
+        ActivityLogger::log(
+            userId: $user->id,
+            action: 'kyc_tier2_completed',
+            description: 'Tier 2 completed: NIN matched the BVN identity; VFD account upgraded',
+            request: $request,
+            metadata: ['name_score' => $passed['name_score'] ?? null, 'dob_checked' => $passed['dob_checked'] ?? null],
+        );
+
+        try {
+            $this->risk->assess($user);
+        } catch (\Throwable $e) {
+            report($e);
+        }
+
+        return response()->json([
+            'message' => 'Your NIN is verified. You are now on Tier 2.',
+            'tier' => (int) $user->tier,
+            'next_step' => $user->address_verified_at ? 'complete' : 'address',
+            'daily_limit' => (int) (config('kyc.daily_limits')[(int) $user->tier] ?? 0),
+        ]);
+    }
+
+    /**
+     * VFD NIN lookup, then the NIN record must belong to the person whose
+     * BVN we already confirmed: same name, and same date of birth when VFD
+     * returns one. Throws on any mismatch; returns the evidence on a pass.
+     */
+    private function checkNin(Request $request, User $user, string $nin, string $ninHash): array
+    {
+        $attemptsKey = $this->ninAttemptsKey($user->id);
+        $attempts = (int) Cache::get($attemptsKey, 0);
+
+        if ($attempts >= (int) config('kyc.nin_attempts_per_hour')) {
+            throw ValidationException::withMessages([
+                'nin' => ['Too many attempts. Please try again in an hour.'],
+            ]);
+        }
+
+        Cache::put($attemptsKey, $attempts + 1, now()->addHour());
+
+        $lookup = $this->vfd->verifyNin($nin);
+
+        if (!$lookup['success']) {
+            $unreachable = empty($lookup['code']);
+            $this->record($request, $user, 'nin_lookup', $unreachable ? 'error' : 'failed', $lookup['code'] ?? null, null, $lookup['message'] ?? null);
+
+            if ($unreachable) {
+                abort(503, 'We could not check your NIN right now. Please try again in a few minutes.');
+            }
+
+            throw ValidationException::withMessages([
+                'nin' => ['We could not verify this NIN. Please check the number and try again.'],
+            ]);
+        }
+
+        $hasName = !empty($lookup['first_name']) || !empty($lookup['last_name']);
+
+        if (!$lookup['valid'] && !$hasName) {
+            $this->record($request, $user, 'nin_lookup', 'failed', '00', null, 'NIN not found');
+
+            throw ValidationException::withMessages([
+                'nin' => ['We could not find this NIN. Please check the number and try again.'],
+            ]);
+        }
+
+        // Name on the NIN record vs the name confirmed from the BVN.
+        $nameScore = IdentityMatch::nameScore(
+            (string) $user->first_name, (string) $user->last_name,
+            $lookup['first_name'], $lookup['middle_name'], $lookup['last_name'],
+        );
+
+        if ($nameScore < (float) config('kyc.nin_name_match_threshold')) {
+            $this->record($request, $user, 'nin_lookup', 'failed', '00', $nameScore, 'Name on NIN does not match BVN');
+
+            throw ValidationException::withMessages([
+                'nin' => ['The name on this NIN does not match the name on your BVN. If your names differ, please update them with NIMC or your bank, or contact support.'],
+            ]);
+        }
+
+        // Date of birth, when VFD returns it.
+        $ninDob = IdentityMatch::parseDate($lookup['date_of_birth']);
+        $bvnDob = $user->date_of_birth ? substr((string) $user->date_of_birth, 0, 10) : null;
+        $dobChecked = $ninDob !== null && $bvnDob !== null;
+
+        if ($dobChecked && $ninDob !== $bvnDob) {
+            $this->record($request, $user, 'nin_lookup', 'failed', '00', $nameScore, 'Date of birth on NIN does not match BVN');
+
+            throw ValidationException::withMessages([
+                'nin' => ['The date of birth on this NIN does not match your BVN. Please contact support.'],
+            ]);
+        }
+
+        $this->record($request, $user, 'nin_lookup', 'passed', '00', $nameScore, $dobChecked ? 'Name and date of birth matched BVN' : 'Name matched BVN', [
+            'dob_checked' => $dobChecked,
+            'nin_last4' => substr($nin, -4),
+        ]);
+
+        return [
+            'nin_hash' => $ninHash,
+            'name_score' => $nameScore,
+            'dob_checked' => $dobChecked,
+        ];
     }
 
     public function confirmNinOtp(Request $request)
@@ -417,6 +601,16 @@ class KycController extends Controller
     private function faceKey(int $userId): string
     {
         return 'kyc_face_passed:' . $userId;
+    }
+
+    private function ninKey(int $userId): string
+    {
+        return 'kyc_nin_passed:' . $userId;
+    }
+
+    private function ninAttemptsKey(int $userId): string
+    {
+        return 'kyc_nin_attempts:' . $userId;
     }
 
     private function properCase(?string $name): ?string
