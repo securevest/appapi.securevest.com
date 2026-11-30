@@ -10,7 +10,7 @@ namespace App\Support;
  */
 final class SettingRules
 {
-    public const GROUPS = ['savings', 'transfers', 'fx', 'cards', 'referrals', 'limits'];
+    public const GROUPS = ['savings', 'transfers', 'fx', 'cards', 'referrals', 'limits', 'bills'];
 
     /** @return array<string, array<string, array{label: string, description: string, unit: string, min: float, max: float, integer: bool}>> */
     public static function all(): array
@@ -50,6 +50,9 @@ final class SettingRules
             ],
             'referrals' => [
                 'referral_reward_amount' => self::rule('Referral reward', 'Paid to the referrer when the person they referred completes identity verification.', 'naira', 0, 10000),
+            ],
+            'bills' => [
+                'data_markup' => self::rule('Data plan markup', "SecureVest's margin added to MostCheapest's price on every data plan. Customers see the new prices within a minute.", 'naira', 0, 1000, true),
             ],
             'limits' => [
                 'tier_1_daily_limit' => self::rule('Tier 1 daily limit', 'The most a Tier 1 customer (BVN and selfie) can send or spend in a day, including charges. Keep it within what VFD allows on Tier 1 accounts, or VFD will refuse the transfers.', 'naira', 0, 100000000, true),

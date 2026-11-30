@@ -7,6 +7,7 @@ use App\Models\BillPayment;
 use App\Models\BillPlan;
 use App\Models\BillProvider;
 use App\Services\ActivityLogger;
+use App\Services\Bills\BillSettings;
 use App\Services\Bills\DataPlanService;
 use Illuminate\Http\Request;
 use Illuminate\Support\Arr;
@@ -54,7 +55,7 @@ class AdminBillProvidersController extends Controller
             'providers' => $providers->map(fn (BillProvider $p) => $p->toArray() + [
                 'all_plans' => ($plans[$p->id] ?? collect())->values(),
             ])->values(),
-            'markup' => (float) config('bills.data.markup'),
+            'markup' => app(BillSettings::class)->dataMarkup(),
         ]);
     }
 
@@ -63,7 +64,7 @@ class AdminBillProvidersController extends Controller
         $data = $request->validate(['network' => ['nullable', 'string', 'max:20']]);
 
         return response()->json([
-            'markup' => (float) config('bills.data.markup'),
+            'markup' => app(BillSettings::class)->dataMarkup(),
             'plans' => array_map(fn ($p) => Arr::only($p, ['id', 'name', 'network', 'category', 'validity', 'cost_price', 'price']), $plans->all($data['network'] ?? null)),
         ]);
     }

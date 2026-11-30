@@ -3,18 +3,24 @@
 namespace App\Services\Bills;
 
 use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Log;
 
 /**
- * Data plans, the DuraPay way: read from our own JSON file
- * (resources/data/data_plans.json, the provider's "Dataplans" section),
- * priced at cost + markup, cleaned up and cached.
+ * Data plans, fetched live from MostCheapest (GET /api/user/), priced at
+ * cost + markup, cleaned up and cached. This is how DuraPay did it before
+ * it moved to a file.
  *
- * Optional fields on any plan in the file:
- *   "selling_price": 650     sell at exactly this price (ignores cost + markup)
- *   "hidden": true           hide this plan
- *   "plan_disabled": true    hide this plan (the provider's own flag)
- *   "name": "MTN Night Plan" override the generated name
+ *   - Fetched at most every 5 minutes (bills.data.cache_seconds).
+ *   - The last good list is kept, so if MostCheapest is down the app still
+ *     has plans. Failing that, the backup file (bills.data.plans_file) is used.
+ *   - /api/user/ also returns the account's PIN, password hash and API token.
+ *     Only the "Dataplans" section is kept; the rest is dropped straight away
+ *     and the response body is never logged.
+ *
+ * Optional per-plan overrides, in resources/data/data_plan_overrides.json,
+ * keyed by plan id:
+ *   { "101": { "selling_price": 650, "hidden": true, "name": "MTN Night Plan" } }
  *
  * Each plan: id, name, size, validity, validity_days, duration_group, price,
  * cost_price, network, category, description, provider, provider_plan_code.
@@ -24,7 +30,8 @@ class DataPlanService
     public const PROVIDER = 'mostcheapest';
 
     private const CACHE_PREFIX = 'bills:data_plans:';
-    private const CACHE_SECONDS = 3600;
+    private const LAST_GOOD_KEY = 'bills:data_plans:last_good';
+    private const REFRESH_GUARD_KEY = 'bills:data_plans:refreshed_recently';
     private const NETWORKS = ['MTN', 'GLO', 'AIRTEL', '9MOBILE'];
     private const EXCLUDED_CATEGORIES = ['TALK MORE'];
 
@@ -40,6 +47,10 @@ class DataPlanService
         return $plans;
     }
 
+    /**
+     * One plan by its provider id. If it is not in the cached list (a plan the
+     * provider just added), the list is fetched again, at most once a minute.
+     */
     public function find(int $id): ?array
     {
         foreach ($this->load() as $plan) {
@@ -48,16 +59,23 @@ class DataPlanService
             }
         }
 
+        if (Cache::add(self::REFRESH_GUARD_KEY, 1, 60)) {
+            $this->flush();
+
+            foreach ($this->load() as $plan) {
+                if ($plan['id'] === $id) {
+                    return $plan;
+                }
+            }
+        }
+
         return null;
     }
 
+    /** Forget the cached list; the next request fetches it again. */
     public function flush(): void
     {
-        $path = $this->path();
-
-        if (is_file($path)) {
-            Cache::forget($this->cacheKey($path));
-        }
+        Cache::forget($this->cacheKey());
     }
 
     /** Plans grouped for the app: Daily, Weekly, Monthly ... */
@@ -116,54 +134,137 @@ class DataPlanService
 
     // ── Loading ───────────────────────────────────────────────────────────
 
-    private function path(): string
+    /** Changing the markup or the overrides file takes effect straight away. */
+    private function cacheKey(): string
     {
-        return (string) config('bills.data.plans_file', resource_path('data/data_plans.json'));
-    }
+        $overrides = $this->overridesPath();
 
-    /** Editing the file or changing the markup refreshes the cache by itself. */
-    private function cacheKey(string $path): string
-    {
         return self::CACHE_PREFIX . md5(implode('|', [
-            $path,
-            (string) @filemtime($path),
-            (string) config('bills.data.markup'),
+            (string) app(BillSettings::class)->dataMarkup(),
             (string) config('bills.data.unavailable_price'),
+            $overrides,
+            (string) @filemtime($overrides),
         ]));
     }
 
     private function load(): array
     {
-        $path = $this->path();
+        $cached = Cache::get($this->cacheKey());
+
+        if (is_array($cached) && $cached !== []) {
+            return $cached;
+        }
+
+        $section = $this->fetch();
+
+        if ($section !== null) {
+            $plans = $this->transform($section);
+
+            if ($plans !== []) {
+                Cache::put($this->cacheKey(), $plans, (int) config('bills.data.cache_seconds', 300));
+                Cache::forever(self::LAST_GOOD_KEY, $section); // plans only, never account details
+
+                return $plans;
+            }
+        }
+
+        // MostCheapest down or empty: the last good list, then the backup file.
+        // Kept for a minute so every request doesn't wait on a provider that is down.
+        $lastGood = Cache::get(self::LAST_GOOD_KEY);
+        $plans = $this->transform(is_array($lastGood) && $lastGood !== [] ? $lastGood : $this->backupFile());
+
+        if ($plans !== []) {
+            Cache::put($this->cacheKey(), $plans, 60);
+        }
+
+        return $plans;
+    }
+
+    /** The "Dataplans" section of /api/user/, or null. Nothing else is kept. */
+    private function fetch(): ?array
+    {
+        try {
+            $response = Http::withHeaders([
+                'Authorization' => 'Token ' . config('bills.mostcheapest.key'),
+                'Accept' => 'application/json',
+            ])
+                ->connectTimeout(10)
+                ->timeout(15)
+                ->get(rtrim((string) config('bills.mostcheapest.base_url', 'https://mostcheapestdata.com'), '/') . '/api/user/');
+        } catch (\Throwable $e) {
+            Log::error('MostCheapest plans fetch failed', ['error' => $e->getMessage()]);
+
+            return null;
+        }
+
+        if ($response->failed()) {
+            // Never log the body: it holds the account PIN, password hash and token.
+            Log::error('MostCheapest plans fetch failed', ['status' => $response->status()]);
+
+            return null;
+        }
+
+        $json = $response->json();
+        $section = is_array($json) ? ($json['Dataplans'] ?? null) : null;
+        unset($json, $response);
+
+        if (!is_array($section) || $section === []) {
+            Log::error('MostCheapest plans fetch returned no Dataplans section');
+
+            return null;
+        }
+
+        return $section;
+    }
+
+    private function backupFile(): array
+    {
+        $path = (string) config('bills.data.plans_file', resource_path('data/data_plans.json'));
 
         if (!is_file($path)) {
-            Log::error('Data plans file not found', ['path' => $path]);
+            Log::error('No data plans: MostCheapest unreachable and no backup file', ['path' => $path]);
 
             return [];
         }
 
-        return Cache::remember($this->cacheKey($path), self::CACHE_SECONDS, function () use ($path) {
-            $json = json_decode((string) file_get_contents($path), true);
+        $json = json_decode((string) file_get_contents($path), true);
 
-            if (!is_array($json)) {
-                Log::error('Data plans file is not valid JSON', ['path' => $path, 'error' => json_last_error_msg()]);
+        return is_array($json) ? (is_array($json['Dataplans'] ?? null) ? $json['Dataplans'] : $json) : [];
+    }
 
-                return [];
-            }
+    private function overridesPath(): string
+    {
+        return (string) config('bills.data.overrides_file', resource_path('data/data_plan_overrides.json'));
+    }
 
-            $dataplans = $json['Dataplans'] ?? $json;
+    private function overrides(): array
+    {
+        $path = $this->overridesPath();
 
-            return $this->transform(is_array($dataplans) ? $dataplans : []);
-        });
+        if (!is_file($path)) {
+            return [];
+        }
+
+        $json = json_decode((string) file_get_contents($path), true);
+
+        if (!is_array($json)) {
+            Log::error('Data plan overrides file is not valid JSON', ['path' => $path]);
+
+            return [];
+        }
+
+        return $json;
     }
 
     // ── Transform ─────────────────────────────────────────────────────────
 
     private function transform(array $dataplans): array
     {
-        $markup = max(0.0, (float) config('bills.data.markup', 20));
+        // Set by finance in Settings (bill_settings).
+        $markup = app(BillSettings::class)->dataMarkup();
         $unavailable = (float) config('bills.data.unavailable_price', 10000);
 
+        $overrides = $this->overrides();
         $plans = [];
         $seen = [];
 
@@ -180,6 +281,10 @@ class DataPlanService
                 }
 
                 $id = (int) ($raw['id'] ?? $raw['dataplan_id'] ?? 0);
+
+                if (isset($overrides[(string) $id]) && is_array($overrides[(string) $id])) {
+                    $raw = array_merge($raw, array_intersect_key($overrides[(string) $id], array_flip(['selling_price', 'hidden', 'name'])));
+                }
                 $cost = (float) ($raw['plan_amount'] ?? 0);
 
                 if ($id <= 0 || isset($seen[$id])) {
@@ -217,7 +322,7 @@ class DataPlanService
                     : round($cost + $markup, 2);
 
                 if ($price < $cost) {
-                    Log::warning('Data plan priced below cost in the plans file; skipped', ['plan_id' => $id, 'price' => $price, 'cost' => $cost]);
+                    Log::warning('Data plan selling price below cost; skipped', ['plan_id' => $id, 'price' => $price, 'cost' => $cost]);
 
                     continue;
                 }

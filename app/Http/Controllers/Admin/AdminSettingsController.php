@@ -3,6 +3,7 @@
 namespace App\Http\Controllers\Admin;
 
 use App\Http\Controllers\Controller;
+use App\Models\BillSetting;
 use App\Models\CardSetting;
 use App\Models\FxSetting;
 use App\Models\ReferralSetting;
@@ -10,6 +11,7 @@ use App\Models\SavingsSetting;
 use App\Models\SettingChange;
 use App\Models\TierLimitSetting;
 use App\Models\TransferSetting;
+use App\Services\Bills\BillSettings;
 use App\Services\CardSettingsService;
 use App\Services\FxSettings;
 use App\Services\ReferralSettingsService;
@@ -25,7 +27,7 @@ use Illuminate\Validation\ValidationException;
  *   GET admin/settings                  every editable setting, its range, recent changes
  *   PUT admin/settings/{group}/{key}    {value, reason}
  * Finance and super admin only. Every change is kept in setting_changes.
- * Groups: savings, transfers, fx, cards, referrals, limits (tier limits).
+ * Groups: savings, transfers, fx, cards, referrals, limits (tier limits), bills.
  */
 class AdminSettingsController extends Controller
 {
@@ -36,10 +38,11 @@ class AdminSettingsController extends Controller
         'cards' => CardSetting::class,
         'referrals' => ReferralSetting::class,
         'limits' => TierLimitSetting::class,
+        'bills' => BillSetting::class,
     ];
 
     /** Groups whose rows are created by their migration and have updated_by_admin_id. */
-    private const FIXED_ROW_GROUPS = ['transfers', 'fx', 'limits'];
+    private const FIXED_ROW_GROUPS = ['transfers', 'fx', 'limits', 'bills'];
 
     public function index()
     {
@@ -136,6 +139,7 @@ class AdminSettingsController extends Controller
             'transfers' => app(TransferSettings::class)->forget(),
             'fx' => app(FxSettings::class)->forget(),
             'limits' => app(TierLimits::class)->forget(),
+            'bills' => app(BillSettings::class)->forget(),
         };
 
         $from = $old === null ? 'not set' : SettingRules::format($old, $rule['unit']);
