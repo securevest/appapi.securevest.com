@@ -65,7 +65,7 @@ class KycNinTest extends TestCase
             'tier' => 1,
             'date_of_birth' => '1990-05-14',
             'bvn_verified_at' => now(),
-            'vfd_account_number' => '1001234567',
+            'vfd_account_number' => '100' . random_int(1000000, 9999999),
             'vfd_account_name' => 'Ada Okafor',
         ])->save();
 
@@ -123,7 +123,7 @@ class KycNinTest extends TestCase
         $this->assertNotNull($user->nin_hash);
 
         Http::assertSent(fn (HttpRequest $r) => str_contains($r->url(), '/client/update')
-            && $r['accountNo'] === '1001234567'
+            && $r['accountNo'] === $user->vfd_account_number
             && $r['nin'] === self::NIN);
 
         $this->assertTrue(KycVerification::where('user_id', $user->id)->where('step', 'nin_lookup')->where('outcome', 'passed')->exists());
