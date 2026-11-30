@@ -264,6 +264,7 @@ Route::prefix('admin')->group(function () {
             Route::post('bill-payments/{bill}/resolve', [AdminBillPaymentsController::class, 'resolve'])->whereNumber('bill');
 
             Route::get('bill-providers', [AdminBillProvidersController::class, 'index']);
+            Route::get('bill-providers/data-plans', [AdminBillProvidersController::class, 'dataPlans']);
             Route::post('bill-providers', [AdminBillProvidersController::class, 'store']);
             Route::put('bill-providers/{provider}', [AdminBillProvidersController::class, 'update']);
             Route::delete('bill-providers/{provider}', [AdminBillProvidersController::class, 'destroy']);
