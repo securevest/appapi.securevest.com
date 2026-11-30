@@ -13,6 +13,8 @@ use App\Services\ActivityLogger;
 use App\Services\CustomerRiskScoringService;
 use App\Services\Kyc\AddressReviewService;
 use App\Services\ReferralRewardService;
+use App\Services\TierLimits;
+use App\Services\TierLimitService;
 use App\Services\Vfd\VfdClient;
 use App\Support\IdentityMatch;
 use Illuminate\Http\Request;
@@ -33,6 +35,7 @@ use Illuminate\Validation\ValidationException;
  *                                   in the dashboard -> VFD account upgraded -> Tier 3
  *
  *   GET kyc/status                  where the customer is, and what's next
+ *   GET kyc/tiers                   every tier: limits, what it needs, and how far they are
  *
  * Every check is recorded in kyc_verifications. Selfies are never stored.
  * The full BVN and NIN are never logged and are encrypted even in the cache.
@@ -44,6 +47,8 @@ class KycController extends Controller
         private ReferralRewardService $referrals,
         private CustomerRiskScoringService $risk,
         private AddressReviewService $addresses,
+        private TierLimits $limits,
+        private TierLimitService $usage,
     ) {}
 
     // ─────────────────────────────────────────────────────────────────────
@@ -52,14 +57,7 @@ class KycController extends Controller
     public function status(Request $request)
     {
         $user = $request->user();
-        $bvnPending = !$user->bvn_verified_at && is_array(Cache::get($this->bvnKey($user->id)));
-
-        $nextStep = match (true) {
-            !$user->bvn_verified_at => $bvnPending ? 'selfie' : 'bvn',
-            !$user->nin_verified_at => 'nin',
-            !$user->address_verified_at => 'address',
-            default => 'complete',
-        };
+        $nextStep = $this->nextStep($user);
 
         return response()->json([
             'tier' => (int) $user->tier,
@@ -72,9 +70,68 @@ class KycController extends Controller
                 'account_number' => $user->vfd_account_number,
                 'account_name' => $user->vfd_account_name,
             ] : null,
-            'daily_limit' => (int) (config('kyc.daily_limits')[(int) $user->tier] ?? 0),
+            'daily_limit' => (int) $this->limits->dailyLimit((int) $user->tier),
             'verification_available' => $this->available(),
             'address_review' => $this->addressReview($user),
+        ]);
+    }
+
+    // ─────────────────────────────────────────────────────────────────────
+    // Account limits screen: every tier, its limits and what it needs
+    // ─────────────────────────────────────────────────────────────────────
+    public function tiers(Request $request)
+    {
+        $user = $request->user();
+        $tier = (int) $user->tier;
+        $review = $this->addressReview($user);
+        $limits = collect($this->limits->table())->keyBy('tier');
+
+        $requirements = [
+            1 => [
+                ['key' => 'bvn', 'label' => 'Bank Verification Number (BVN)', 'done' => (bool) $user->bvn_verified_at],
+                ['key' => 'selfie', 'label' => 'A selfie that matches your BVN photo', 'done' => (bool) $user->bvn_verified_at],
+            ],
+            2 => [
+                ['key' => 'nin', 'label' => 'National Identification Number (NIN) in the same name as your BVN', 'done' => (bool) $user->nin_verified_at],
+            ],
+            3 => [
+                ['key' => 'address', 'label' => 'Proof of address: a utility bill, bank statement, tenancy agreement or government letter from the last 3 months', 'done' => (bool) $user->address_verified_at],
+            ],
+        ];
+
+        $tiers = [];
+
+        foreach ([1, 2, 3] as $t) {
+            $status = match (true) {
+                $tier >= $t => $t === $tier ? 'current' : 'completed',
+                $t === 3 && ($review['status'] ?? null) === 'pending' && $tier === 2 => 'in_review',
+                $t === $tier + 1 => 'next',
+                default => 'locked',
+            };
+
+            $tiers[] = [
+                'tier' => $t,
+                'name' => "Tier {$t}",
+                'status' => $status,
+                'daily_limit' => $limits[$t]['daily_limit'],
+                'max_balance' => $limits[$t]['max_balance'],
+                'requirements' => $requirements[$t],
+            ];
+        }
+
+        $spent = $tier > 0 ? $this->usage->amountSpentToday($user) : 0.0;
+        $daily = $this->limits->dailyLimit($tier);
+
+        return response()->json([
+            'current_tier' => $tier,
+            'daily_limit' => $daily,
+            'max_balance' => $this->limits->maxBalance($tier),
+            'spent_today' => $spent,
+            'remaining_today' => max(0, round($daily - $spent, 2)),
+            'next_step' => $this->nextStep($user),
+            'address_review' => $review,
+            'verification_available' => $this->available(),
+            'tiers' => $tiers,
         ]);
     }
 
@@ -476,7 +533,7 @@ class KycController extends Controller
             'message' => 'Your NIN is verified. You are now on Tier 2.',
             'tier' => (int) $user->tier,
             'next_step' => $user->address_verified_at ? 'complete' : 'address',
-            'daily_limit' => (int) (config('kyc.daily_limits')[(int) $user->tier] ?? 0),
+            'daily_limit' => (int) $this->limits->dailyLimit((int) $user->tier),
         ]);
     }
 
@@ -615,6 +672,18 @@ class KycController extends Controller
     private function faceKey(int $userId): string
     {
         return 'kyc_face_passed:' . $userId;
+    }
+
+    private function nextStep(User $user): string
+    {
+        $bvnPending = !$user->bvn_verified_at && is_array(Cache::get($this->bvnKey($user->id)));
+
+        return match (true) {
+            !$user->bvn_verified_at => $bvnPending ? 'selfie' : 'bvn',
+            !$user->nin_verified_at => 'nin',
+            !$user->address_verified_at => 'address',
+            default => 'complete',
+        };
     }
 
     /** The latest Tier 3 submission as the customer sees it, or null. */

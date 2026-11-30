@@ -15,10 +15,10 @@ use Illuminate\Validation\ValidationException;
 /**
  * Daily limits and maximum balances by KYC tier, in NGN.
  *
- * Daily limits come from config/kyc.php (the one source):
- *   Tier 1 ₦50,000 | Tier 2 ₦200,000 | Tier 3 ₦1,000,000
- * Maximum balances follow CBN's tiers:
- *   Tier 1 ₦300,000 | Tier 2 ₦500,000 | Tier 3 no cap
+ * Daily limits and maximum balances come from TierLimits, which admins
+ * change in Settings. Starting values (as agreed with VFD):
+ *   Daily   Tier 1 ₦50,000  | Tier 2 ₦200,000 | Tier 3 ₦1,000,000
+ *   Balance Tier 1 ₦300,000 | Tier 2 ₦500,000 | Tier 3 no cap
  *
  * "Spent today" is every NAIRA debit today INCLUDING fees (total_amount),
  * less anything returned today: failed transfers, savings deposits the bank
@@ -29,32 +29,17 @@ use Illuminate\Validation\ValidationException;
  */
 class TierLimitService
 {
-    private const MAX_BALANCE = [
-        0 => 0,
-        1 => 300_000,
-        2 => 500_000,
-        3 => null, // no cap
-    ];
+    public function __construct(private TierLimits $limits) {}
 
     public function dailyLimitFor(User $user): float
     {
-        return (float) (config('kyc.daily_limits')[(int) $user->tier] ?? 0);
+        return $this->limits->dailyLimit((int) $user->tier);
     }
 
-    /** null = no cap. An unknown tier gets a cap of 0. */
+    /** null = no cap. Tier 0 or an unknown tier gets a cap of 0. */
     public function maxBalanceFor(User $user): ?float
     {
-        $tier = (int) $user->tier;
-
-        // array_key_exists, not ??: a null value here means "no cap", and ??
-        // would treat it as missing and turn it into 0.
-        if (!array_key_exists($tier, self::MAX_BALANCE)) {
-            return 0.0;
-        }
-
-        $max = self::MAX_BALANCE[$tier];
-
-        return $max === null ? null : (float) $max;
+        return $this->limits->maxBalance((int) $user->tier);
     }
 
     public function amountSpentToday(User $user): float

@@ -8,11 +8,13 @@ use App\Models\FxSetting;
 use App\Models\ReferralSetting;
 use App\Models\SavingsSetting;
 use App\Models\SettingChange;
+use App\Models\TierLimitSetting;
 use App\Models\TransferSetting;
 use App\Services\CardSettingsService;
 use App\Services\FxSettings;
 use App\Services\ReferralSettingsService;
 use App\Services\SavingsSettingsService;
+use App\Services\TierLimits;
 use App\Services\TransferSettings;
 use App\Support\SettingRules;
 use Illuminate\Http\Request;
@@ -23,6 +25,7 @@ use Illuminate\Validation\ValidationException;
  *   GET admin/settings                  every editable setting, its range, recent changes
  *   PUT admin/settings/{group}/{key}    {value, reason}
  * Finance and super admin only. Every change is kept in setting_changes.
+ * Groups: savings, transfers, fx, cards, referrals, limits (tier limits).
  */
 class AdminSettingsController extends Controller
 {
@@ -32,10 +35,11 @@ class AdminSettingsController extends Controller
         'fx' => FxSetting::class,
         'cards' => CardSetting::class,
         'referrals' => ReferralSetting::class,
+        'limits' => TierLimitSetting::class,
     ];
 
     /** Groups whose rows are created by their migration and have updated_by_admin_id. */
-    private const FIXED_ROW_GROUPS = ['transfers', 'fx'];
+    private const FIXED_ROW_GROUPS = ['transfers', 'fx', 'limits'];
 
     public function index()
     {
@@ -97,6 +101,10 @@ class AdminSettingsController extends Controller
                 $this->assertRatesInOrder($key, $new);
             }
 
+            if ($group === 'limits') {
+                $this->assertLimitsInOrder($key, $new);
+            }
+
             if ($row) {
                 $row->forceFill(['value' => $stored, $adminColumn => $admin->id])->save();
             } elseif ($fixedRows) {
@@ -127,6 +135,7 @@ class AdminSettingsController extends Controller
             'referrals' => app(ReferralSettingsService::class)->set($key, $stored, $admin->id),
             'transfers' => app(TransferSettings::class)->forget(),
             'fx' => app(FxSettings::class)->forget(),
+            'limits' => app(TierLimits::class)->forget(),
         };
 
         $from = $old === null ? 'not set' : SettingRules::format($old, $rule['unit']);
@@ -157,6 +166,39 @@ class AdminSettingsController extends Controller
         if ($sell > $buy) {
             throw ValidationException::withMessages(['value' => [
                 'The sell rate (₦' . number_format($sell, 2) . ') cannot be higher than the buy rate (₦' . number_format($buy, 2) . '), or customers could make money converting back and forth.',
+            ]]);
+        }
+    }
+
+    /**
+     * A higher tier must never allow less than a lower one: Tier 1 <= Tier 2
+     * <= Tier 3, for daily limits and for maximum balances. A Tier 3 maximum
+     * balance of 0 means no cap and always passes.
+     */
+    private function assertLimitsInOrder(string $key, float $new): void
+    {
+        if (!preg_match('/^tier_([123])_(daily_limit|max_balance)$/', $key, $m)) {
+            return;
+        }
+
+        $kind = $m[2];
+        $values = [];
+
+        foreach ([1, 2, 3] as $tier) {
+            $k = "tier_{$tier}_{$kind}";
+            $values[$tier] = $k === $key ? $new : (float) TierLimitSetting::where('key', $k)->lockForUpdate()->value('value');
+        }
+
+        $uncapped = $kind === 'max_balance' && $values[3] <= 0;
+        $label = $kind === 'daily_limit' ? 'daily limit' : 'maximum balance';
+
+        $ordered = $values[1] <= $values[2] && ($uncapped || $values[2] <= $values[3]);
+
+        if (!$ordered) {
+            throw ValidationException::withMessages(['value' => [
+                "Each tier's {$label} must be at least the one below it. With this change: Tier 1 ₦" . number_format($values[1])
+                . ', Tier 2 ₦' . number_format($values[2])
+                . ', Tier 3 ' . ($uncapped ? 'no limit' : '₦' . number_format($values[3])) . '.',
             ]]);
         }
     }

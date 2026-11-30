@@ -10,7 +10,7 @@ namespace App\Support;
  */
 final class SettingRules
 {
-    public const GROUPS = ['savings', 'transfers', 'fx', 'cards', 'referrals'];
+    public const GROUPS = ['savings', 'transfers', 'fx', 'cards', 'referrals', 'limits'];
 
     /** @return array<string, array<string, array{label: string, description: string, unit: string, min: float, max: float, integer: bool}>> */
     public static function all(): array
@@ -50,6 +50,14 @@ final class SettingRules
             ],
             'referrals' => [
                 'referral_reward_amount' => self::rule('Referral reward', 'Paid to the referrer when the person they referred completes identity verification.', 'naira', 0, 10000),
+            ],
+            'limits' => [
+                'tier_1_daily_limit' => self::rule('Tier 1 daily limit', 'The most a Tier 1 customer (BVN and selfie) can send or spend in a day, including charges. Keep it within what VFD allows on Tier 1 accounts, or VFD will refuse the transfers.', 'naira', 0, 100000000, true),
+                'tier_2_daily_limit' => self::rule('Tier 2 daily limit', 'The most a Tier 2 customer (NIN added) can send or spend in a day, including charges. Keep it within what VFD allows on Tier 2 accounts.', 'naira', 0, 100000000, true),
+                'tier_3_daily_limit' => self::rule('Tier 3 daily limit', 'The most a Tier 3 customer (address verified) can send or spend in a day, including charges. Keep it within what VFD allows on Tier 3 accounts.', 'naira', 0, 100000000, true),
+                'tier_1_max_balance' => self::rule('Tier 1 maximum balance', 'The most a Tier 1 customer can hold. Money that would go over it is refused.', 'naira', 0, 1000000000, true),
+                'tier_2_max_balance' => self::rule('Tier 2 maximum balance', 'The most a Tier 2 customer can hold.', 'naira', 0, 1000000000, true),
+                'tier_3_max_balance' => self::rule('Tier 3 maximum balance', 'The most a Tier 3 customer can hold. Set 0 for no limit.', 'naira', 0, 1000000000, true),
             ],
         ];
     }

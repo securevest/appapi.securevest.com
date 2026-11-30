@@ -78,6 +78,7 @@ Route::middleware('app.origin')->group(function () {
 
         // KYC with VFD (paid third-party calls)
         Route::get('kyc/status', [KycController::class, 'status']);
+        Route::get('kyc/tiers', [KycController::class, 'tiers']);
         Route::middleware('throttle:kyc')->group(function () {
             Route::post('kyc/verify-bvn', [KycController::class, 'verifyBvn']);
             Route::post('kyc/verify-selfie', [KycController::class, 'verifySelfie']);
