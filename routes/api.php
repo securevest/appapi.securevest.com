@@ -18,6 +18,7 @@ use App\Http\Controllers\Admin\AdminSavingsController;
 use App\Http\Controllers\Admin\AdminScreeningController;
 use App\Http\Controllers\Admin\AdminSecurityEventsController;
 use App\Http\Controllers\Admin\AdminSettingsController;
+use App\Http\Controllers\Admin\AdminSystemController;
 use App\Http\Controllers\Admin\AdminUserController;
 use App\Http\Controllers\Auth\AuthController;
 use App\Http\Controllers\Auth\OtpController;
@@ -275,6 +276,7 @@ Route::prefix('admin')->group(function () {
             Route::post('reconciliation/pool-checks', [AdminReconciliationController::class, 'poolCheck']);
 
             Route::get('settings', [AdminSettingsController::class, 'index']);
+            Route::get('system/vfd', [AdminSystemController::class, 'vfd']);
             Route::put('settings/{group}/{key}', [AdminSettingsController::class, 'update'])
                 ->whereIn('group', SettingRules::GROUPS);
 
@@ -303,6 +305,9 @@ Route::prefix('admin')->group(function () {
 
         // Super admin only: who has access.
         Route::middleware('is.super_admin')->group(function () {
+            // VFD on/off for the whole of SecureVest.
+            Route::put('system/vfd', [AdminSystemController::class, 'updateVfd']);
+
             Route::get('admins', [AdminManagementController::class, 'index']);
             Route::post('admins', [AdminManagementController::class, 'store']);
             Route::post('admins/{admin}/deactivate', [AdminManagementController::class, 'deactivate']);

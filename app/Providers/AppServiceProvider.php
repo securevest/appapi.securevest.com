@@ -2,8 +2,10 @@
 
 namespace App\Providers;
 
+use App\Services\VfdSwitch;
 use Illuminate\Cache\RateLimiting\Limit;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Queue;
 use Illuminate\Support\Facades\RateLimiter;
 use Illuminate\Support\ServiceProvider;
 use Illuminate\Support\Str;
@@ -15,6 +17,17 @@ class AppServiceProvider extends ServiceProvider
 
     public function boot(): void
     {
+        /*
+         * VFD on/off comes from the dashboard (system_switches), not from
+         * VFD_ENABLED. Set it now for this request or command, and again
+         * before each queued job, because queue workers run for hours and a
+         * super admin may switch VFD off in the meantime.
+         */
+        if ($this->shouldReadVfdSwitch()) {
+            $this->app->make(VfdSwitch::class)->apply();
+            Queue::looping(fn () => $this->app->make(VfdSwitch::class)->apply());
+        }
+
         /*
          * Password policy, used everywhere via Password::defaults()
          * (registration, password reset, password change). Fixes AUTH-05:
@@ -144,6 +157,28 @@ class AppServiceProvider extends ServiceProvider
         RateLimiter::for('api-user', function (Request $request) {
             return Limit::perMinute(120)->by('api|' . $this->userKey($request));
         });
+    }
+
+    /**
+     * Build and deploy commands (composer's package:discover, config/route
+     * caching, migrations) run when there may be no database yet, and don't
+     * move money, so they skip reading the switch.
+     */
+    private function shouldReadVfdSwitch(): bool
+    {
+        if (!$this->app->runningInConsole() || $this->app->runningUnitTests()) {
+            return true;
+        }
+
+        $command = (string) ($_SERVER['argv'][1] ?? '');
+
+        foreach (['package:', 'config:', 'route:', 'view:', 'event:', 'optimize', 'key:', 'migrate', 'db:', 'storage:', 'vendor:', 'list', 'about', 'clear-compiled', 'cache:', 'tinker'] as $prefix) {
+            if ($command === '' || str_starts_with($command, $prefix)) {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     /**
