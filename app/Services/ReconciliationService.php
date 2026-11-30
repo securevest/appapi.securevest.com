@@ -3,6 +3,7 @@
 namespace App\Services;
 
 use App\Models\Admin;
+use App\Models\BillPayment;
 use App\Models\CardOperation;
 use App\Models\CurrencyConversion;
 use App\Models\ReconciliationItem;
@@ -188,6 +189,9 @@ class ReconciliationService
             'transfers' => TransferOrder::where('user_id', $user->id)->where('status', TransferOrder::PENDING)->count(),
             'transfer_fees' => TransferOrder::where('user_id', $user->id)->where('fee_status', TransferOrder::FEE_PENDING)->count(),
             'conversions' => CurrencyConversion::where('user_id', $user->id)->where('status', CurrencyConversion::RESERVED)->count(),
+            'bill_payments' => BillPayment::where('user_id', $user->id)
+                ->whereIn('status', [BillPayment::CHARGING, BillPayment::RESERVED, BillPayment::REFUND_PENDING])
+                ->count(),
             'card_payments' => CardOperation::where('user_id', $user->id)
                 ->whereIn('status', [CardOperation::CHARGING, CardOperation::RESERVED, CardOperation::REFUND_PENDING])
                 ->count(),

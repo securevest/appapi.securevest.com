@@ -2,6 +2,7 @@
 
 namespace App\Services;
 
+use App\Models\BillPayment;
 use App\Models\CardOperation;
 use App\Models\CurrencyConversion;
 use App\Models\SavingsMovement;
@@ -21,8 +22,8 @@ use Illuminate\Validation\ValidationException;
  *
  * "Spent today" is every NAIRA debit today INCLUDING fees (total_amount),
  * less anything returned today: failed transfers, savings deposits the bank
- * reversed, Naira-to-dollar conversions that were reversed, and card payments
- * made in Naira that were refunded. Dollar debits are not Naira and never
+ * reversed, Naira-to-dollar conversions that were reversed, card payments
+ * made in Naira that were refunded, and bills that were refunded. Dollar debits are not Naira and never
  * count. Reserved items count straight away, so several started at once
  * can't add up to more than the limit.
  */
@@ -90,7 +91,13 @@ class TierLimitService
             ->whereDate('created_at', $today)
             ->sum('ngn_amount');
 
-        return max(0, round($debits - $failedTransfers - $reversedSavings - $reversedConversions - $refundedCardPayments, 2));
+        $refundedBills = (float) BillPayment::where('user_id', $user->id)
+            ->where('status', BillPayment::REVERSED)
+            ->whereNotNull('reversal_transaction_id')
+            ->whereDate('created_at', $today)
+            ->sum('amount');
+
+        return max(0, round($debits - $failedTransfers - $reversedSavings - $reversedConversions - $refundedCardPayments - $refundedBills, 2));
     }
 
     public function remainingDailyLimit(User $user): float

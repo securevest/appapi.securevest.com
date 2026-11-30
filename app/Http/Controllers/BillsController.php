@@ -2,26 +2,38 @@
 
 namespace App\Http\Controllers;
 
+use App\Exceptions\WalletBusyException;
 use App\Http\Requests\Bills\PayBillRequest;
+use App\Models\BillBeneficiary;
 use App\Models\BillPayment;
-use App\Models\BillPlan;
 use App\Models\BillProvider;
-use App\Models\Transaction;
-use App\Models\TransactionCategory;
-use App\Models\User;
-use App\Services\ActivityLogger;
-use App\Services\DataStationService;
-use App\Services\TransactionHashService;
-use App\Traits\VerifiesPin;
+use App\Services\Bills\BillPaymentService;
+use App\Services\Bills\BillProviderClient;
+use App\Services\Bills\DataPlanService;
+use App\Services\PinGuard;
 use Illuminate\Http\Request;
-use Illuminate\Support\Facades\DB;
-use Illuminate\Support\Str;
 use Illuminate\Validation\ValidationException;
 
+/**
+ * Airtime, data, electricity and cable TV.
+ *
+ *   GET  bills/catalog                 providers by type; cable packages with their prices
+ *   GET  bills/data-plans?network=MTN  data plans, grouped (Daily, Weekly, Monthly ...)
+ *   POST bills/validate-meter          {meter_number, disco, meter_type}
+ *   POST bills/validate-iuc            {smart_card_number, provider}
+ *   POST bills/pay                     see PayBillRequest
+ *   GET  bills/beneficiaries?type=
+ *
+ * bills/pay: delivered -> 201, processing or being checked -> 202, refunded -> 422.
+ */
 class BillsController extends Controller
 {
-
-    use VerifiesPin;
+    public function __construct(
+        private BillPaymentService $bills,
+        private BillProviderClient $client,
+        private DataPlanService $dataPlans,
+        private PinGuard $pins,
+    ) {}
 
     public function catalog()
     {
@@ -30,9 +42,81 @@ class BillsController extends Controller
             ->orderBy('category')
             ->orderBy('sort_order')
             ->get()
+            ->map(fn (BillProvider $p) => [
+                'id' => $p->id,
+                'category' => $p->category,
+                'name' => $p->name,
+                'code' => $p->code,
+                'logo_url' => $p->logo_url,
+                'meta' => $p->meta,
+                // Only cable packages come from here; data plans come from bills/data-plans.
+                'plans' => $p->category === 'cable'
+                    ? $p->plans->map(fn ($plan) => [
+                        'id' => $plan->id,
+                        'name' => $plan->name,
+                        'validity' => $plan->validity,
+                        'price' => (float) $plan->price,
+                    ])->values()
+                    : [],
+            ])
             ->groupBy('category');
 
-        return response()->json(['catalog' => $providers]);
+        return response()->json([
+            'catalog' => $providers,
+            'limits' => config('bills.limits'),
+        ]);
+    }
+
+    public function dataPlans(Request $request)
+    {
+        $data = $request->validate(['network' => ['nullable', 'string', 'max:20']]);
+
+        $plans = $this->dataPlans->grouped($data['network'] ?? null);
+
+        if ($plans === []) {
+            return response()->json(['message' => 'Data plans are unavailable right now. Please try again shortly.', 'plans' => []], 503);
+        }
+
+        return response()->json(['plans' => $plans]);
+    }
+
+    public function validateMeter(Request $request)
+    {
+        $data = $request->validate([
+            'meter_number' => ['required', 'string', 'regex:/^\d{6,20}$/'],
+            'disco' => ['required', 'string', 'max:50'], // bill_provider code
+            'meter_type' => ['required', 'in:prepaid,postpaid'],
+        ]);
+
+        $provider = $this->activeProvider('electricity', $data['disco']);
+        $result = $this->client->validateMeter($data['meter_number'], (string) ($provider->external_reference['disco_name'] ?? $provider->code), $data['meter_type']);
+
+        if (!$result['valid']) {
+            throw ValidationException::withMessages(['meter_number' => [$result['message']]]);
+        }
+
+        return response()->json([
+            'customer_name' => $result['name'],
+            'customer_address' => $result['address'],
+        ]);
+    }
+
+    public function validateIuc(Request $request)
+    {
+        $data = $request->validate([
+            'smart_card_number' => ['required', 'string', 'regex:/^\d{6,20}$/'],
+            'provider' => ['required', 'string', 'max:50'],
+        ]);
+
+        $provider = $this->activeProvider('cable', $data['provider']);
+        $ext = (array) $provider->external_reference;
+        $result = $this->client->validateSmartCard($data['smart_card_number'], (string) ($ext['cablename'] ?? $ext['cablename_id'] ?? $provider->code));
+
+        if (!$result['valid']) {
+            throw ValidationException::withMessages(['smart_card_number' => [$result['message']]]);
+        }
+
+        return response()->json(['customer_name' => $result['name']]);
     }
 
     public function pay(PayBillRequest $request)
@@ -40,275 +124,79 @@ class BillsController extends Controller
         $user = $request->user();
         $data = $request->validated();
 
-        $this->verifyPin($user, $data['pin']);
-
-        $amount = (float) $data['amount'];
-
-        [$txn, $billPayment] = DB::transaction(function () use ($request, $user, $data, $amount) {
-            $lockedUser = \App\Models\User::where('id', $user->id)->lockForUpdate()->first();
-
-            if ($lockedUser->ngn_balance < $amount) {
-                throw ValidationException::withMessages([
-                    'amount' => ['Insufficient wallet balance.'],
-                ]);
-            }
-
-            $balanceBefore = $lockedUser->ngn_balance;
-            $balanceAfter = $balanceBefore - $amount;
-            $lockedUser->forceFill(['ngn_balance' => $balanceAfter])->save();
-
-            $category = TransactionCategory::where('slug', $data['type'])->first()
-                ?? TransactionCategory::where('slug', 'bills')->first();
-
-            $txn = Transaction::create([
-                'reference' => 'BILL-' . Str::upper(Str::random(12)),
-                'user_id' => $lockedUser->id,
-                'transaction_category_id' => $category?->id,
-                'type' => 'debit',
-                'channel' => 'app',
-                'currency' => 'NGN',
-                'amount' => $amount,
-                'fee' => 0,
-                'total_amount' => $amount,
-                'ngn_balance_before' => $balanceBefore,
-                'ngn_balance_after' => $balanceAfter,
-                'usd_balance_before' => $lockedUser->usd_balance,
-                'usd_balance_after' => $lockedUser->usd_balance,
-                'status' => 'successful', // the wallet debit itself is final
-                'initiated_at' => now(),
-                'completed_at' => now(),
-                'provider' => 'datastation',
-                'narration' => $this->buildNarration($data),
-                'ip_address' => $request->ip(),
-            ]);
-
-            app(TransactionHashService::class)->chainAndSave($txn);
-
-            $billPayment = BillPayment::create([
-                'user_id' => $lockedUser->id,
-                'transaction_id' => $txn->id,
-                'type' => $data['type'],
-                'provider' => $data['provider'],
-                'recipient' => $data['recipient'],
-                'plan_name' => $data['plan_name'] ?? null,
-                'meter_type' => $data['meter_type'] ?? null,
-                'amount' => $amount,
-                'status' => 'pending', // the actual delivery is still unconfirmed
-            ]);
-
-            return [$txn, $billPayment];
-        });
-
-        // Now attempt the actual DataStation call, outside the DB transaction
-        // (an external HTTP call has no place inside a DB lock/transaction —
-        // it would hold the row lock open for the full network round trip).
-        $provider = BillProvider::where('code', $data['provider'])->firstOrFail();
-        $ref = $provider->external_reference ?? [];
-        $dataStation = app(DataStationService::class);
+        $this->pins->check($user, $data['pin'], $request);
 
         try {
-            $providerResult = match ($data['type']) {
-                'airtime' => $dataStation->buyAirtime($ref['network_id'], $data['recipient'], $amount),
-                'data' => $this->purchaseData($dataStation, $provider, $ref, $data),
-                'electricity' => $dataStation->payElectricity($ref['disco_name'], $amount, $data['recipient'], $data['meter_type'] === 'prepaid' ? 1 : 2),
-                'cable' => $this->purchaseCable($dataStation, $provider, $ref, $data),
-                default => ['success' => false, 'message' => 'Unsupported bill type.'],
-            };
-        } catch (\Throwable $e) {
-            // Network error, timeout, or anything unexpected — genuinely
-            // ambiguous. Leave status as 'pending' for the reconciliation
-            // job to resolve later; do NOT refund here, since it may have
-            // actually succeeded on DataStation's end.
-            report($e);
-
-            return response()->json([
-                'message' => 'Your payment is processing. You will be notified once it completes.',
-                'bill_payment' => $billPayment->fresh(),
-                'new_wallet_balance' => $user->fresh()->ngn_balance,
-            ], 202);
+            $bill = $this->bills->pay($user, $data, $request->header('X-Idempotency-Key'), $request);
+        } catch (WalletBusyException $e) {
+            return response()->json(['message' => $e->getMessage()], 429);
         }
 
-        if ($providerResult['success']) {
-            $billPayment->forceFill([
-                'status' => 'successful',
-                'provider_reference' => $providerResult['reference'] ?? null,
-                'provider_response' => $providerResult['raw'],
-            ])->save();
+        $body = [
+            'bill_payment' => $this->publicBill($bill),
+            'new_wallet_balance' => (float) $user->fresh()->ngn_balance,
+        ];
 
-            if (in_array($data['type'], ['airtime', 'data']) && ($data['save_beneficiary'] ?? false)) {
-                \App\Models\BillBeneficiary::updateOrCreate(
-                    ['user_id' => $user->id, 'type' => $data['type'], 'recipient' => $data['recipient']],
-                    ['provider' => $data['provider'], 'last_used_at' => now()]
-                );
+        return match ($bill->status) {
+            BillPayment::COMPLETED => response()->json(['message' => $this->successMessage($bill), 'status' => 'successful'] + $body, 201),
 
-                \App\Models\BillBeneficiary::where('user_id', $user->id)
-                ->where('type', $data['type'])
-                ->where('recipient', $data['recipient'])
-                ->update(['last_used_at' => now()]);
-            }
-
-            ActivityLogger::log(
-                userId: $user->id,
-                action: 'bill_payment',
-                description: "Paid ₦{$amount} for {$data['type']} ({$data['provider']}) via DataStation",
-                request: $request,
-                metadata: ['bill_payment_id' => $billPayment->id],
-            );
-
-            return response()->json([
-                'message' => $providerResult['message'] ?? 'Payment successful.',
-                'bill_payment' => $billPayment->fresh(),
-                'new_wallet_balance' => $user->fresh()->ngn_balance,
-            ], 201);
-        }
-
-        // Clean, confirmed failure from DataStation (not ambiguous) — safe
-        // to refund immediately, since we know for certain nothing was delivered.
-        DB::transaction(function () use ($user, $amount, $billPayment, $providerResult) {
-            $lockedUser = \App\Models\User::where('id', $user->id)->lockForUpdate()->first();
-            $balanceBefore = $lockedUser->ngn_balance;
-            $balanceAfter = $balanceBefore + $amount;
-            $lockedUser->forceFill(['ngn_balance' => $balanceAfter])->save();
-
-            $billPayment->forceFill([
+            BillPayment::REVERSED => response()->json([
+                'message' => 'This did not go through, so your money has been returned to your wallet.',
                 'status' => 'failed',
-                'provider_response' => $providerResult['raw'] ?? null,
-            ])->save();
+            ] + $body, 422),
 
-            $category = TransactionCategory::where('slug', 'bills')->first();
-            $refundTxn = Transaction::create([
-                'reference' => 'REFUND-' . Str::upper(Str::random(12)),
-                'user_id' => $lockedUser->id,
-                'transaction_category_id' => $category?->id,
-                'type' => 'credit',
-                'channel' => 'app',
-                'currency' => 'NGN',
-                'amount' => $amount,
-                'fee' => 0,
-                'total_amount' => $amount,
-                'ngn_balance_before' => $balanceBefore,
-                'ngn_balance_after' => $balanceAfter,
-                'usd_balance_before' => $lockedUser->usd_balance,
-                'usd_balance_after' => $lockedUser->usd_balance,
-                'status' => 'successful',
-                'initiated_at' => now(),
-                'completed_at' => now(),
-                'provider' => 'internal_wallet_transfer',
-                'narration' => 'Refund: failed bill payment',
-            ]);
+            BillPayment::REVIEW => response()->json([
+                'message' => 'We are confirming this with the provider. We will update you shortly.',
+                'status' => 'processing',
+            ] + $body, 202),
 
-            app(TransactionHashService::class)->chainAndSave($refundTxn);
-        });
-
-        throw ValidationException::withMessages([
-            'provider' => [$providerResult['message'] ?? 'The transaction could not be completed. Your wallet has been refunded.'],
-        ]);
-    }
-
-    private function purchaseData(DataStationService $dataStation, BillProvider $provider, array $ref, array $data): array
-    {
-        $plan = BillPlan::where('bill_provider_id', $provider->id)
-            ->where('name', $data['plan_name'])
-            ->first();
-
-        if (!$plan || !isset($plan->external_reference['plan_id'])) {
-            return ['success' => false, 'message' => 'Selected data plan is no longer available.'];
-        }
-
-        return $dataStation->buyData($ref['network_id'], $data['recipient'], $plan->external_reference['plan_id']);
-    }
-
-    private function purchaseCable(DataStationService $dataStation, BillProvider $provider, array $ref, array $data): array
-    {
-        $plan = BillPlan::where('bill_provider_id', $provider->id)
-            ->where('name', $data['plan_name'])
-            ->first();
-
-        if (!$plan || !isset($plan->external_reference['cableplan_id'])) {
-            return ['success' => false, 'message' => 'Selected cable package is no longer available.'];
-        }
-
-        return $dataStation->buyCable($ref['cablename_id'], $plan->external_reference['cableplan_id'], $data['recipient']);
-    }
-
-    private function buildNarration(array $data): string
-    {
-        return match ($data['type']) {
-            'airtime' => "Airtime top-up ({$data['provider']}) — {$data['recipient']}",
-            'data' => "Data purchase ({$data['provider']} - {$data['plan_name']}) — {$data['recipient']}",
-            'electricity' => "Electricity payment ({$data['provider']}) — {$data['recipient']}",
-            'cable' => "Cable TV renewal ({$data['provider']} - {$data['plan_name']}) — {$data['recipient']}",
-            default => 'Bill payment',
+            default => response()->json([
+                'message' => 'Your payment is processing. If it does not complete, your money will be returned automatically.',
+                'status' => 'processing',
+            ] + $body, 202),
         };
     }
 
-    public function validateMeter(Request $request)
-    {
-
-        $data = $request->validate([
-            'meter_number' => ['required', 'string'],
-            'disco' => ['required', 'string'], // bill_provider code
-            'meter_type' => ['required', 'in:prepaid,postpaid'],
-        ]);
-
-        $provider = BillProvider::where('code', $data['disco'])->firstOrFail();
-        $discoName = $provider->external_reference['disco_name'] ?? $provider->name;
-
-        $result = app(DataStationService::class)->validateMeter(
-            $data['meter_number'],
-            $discoName,
-            $data['meter_type'] === 'prepaid' ? 1 : 2
-        );
-
-        if (!$result['success']) {
-            throw ValidationException::withMessages([
-                'meter_number' => [$result['message'] ?? 'Invalid meter number.'],
-            ]);
-        }
-
-        return response()->json([
-            'customer_name' => $result['customer_name'],
-            'customer_address' => $result['customer_address'],
-        ]);
-    }
-
-    public function validateIuc(Request $request)
-    {
-        
-        $data = $request->validate([
-            'smart_card_number' => ['required', 'string'],
-            'provider' => ['required', 'string'],
-        ]);
-
-        $provider = BillProvider::where('code', $data['provider'])->firstOrFail();
-
-        $result = app(DataStationService::class)->validateIuc($data['smart_card_number'], $provider->name);
-
-        if (!$result['success']) {
-            throw ValidationException::withMessages([
-                'smart_card_number' => [$result['message'] ?? 'Invalid smart card / IUC number.'],
-            ]);
-        }
-
-        return response()->json(['customer_name' => $result['customer_name']]);
-    }
-
-
     public function beneficiaries(Request $request)
     {
-        $type = $request->query('type'); // 'airtime' or 'data'
+        $data = $request->validate(['type' => ['nullable', 'in:airtime,data']]);
 
-        $query = \App\Models\BillBeneficiary::where('user_id', $request->user()->id);
-
-        if ($type) {
-            $query->where('type', $type);
-        }
-
-        $beneficiaries = $query->orderByDesc('last_used_at')->limit(5)->get();
+        $beneficiaries = BillBeneficiary::where('user_id', $request->user()->id)
+            ->when($data['type'] ?? null, fn ($q, $type) => $q->where('type', $type))
+            ->orderByDesc('last_used_at')
+            ->limit(5)
+            ->get();
 
         return response()->json(['beneficiaries' => $beneficiaries]);
     }
 
+    private function activeProvider(string $category, string $code): BillProvider
+    {
+        $provider = BillProvider::where('category', $category)->where('code', $code)->where('is_active', true)->first();
 
+        if (!$provider) {
+            throw ValidationException::withMessages(['provider' => ['This provider is not available right now.']]);
+        }
 
+        return $provider;
+    }
+
+    private function publicBill(BillPayment $bill): array
+    {
+        return $bill->only([
+            'reference', 'type', 'provider', 'recipient', 'customer_name', 'plan_name',
+            'meter_type', 'amount', 'status', 'token', 'created_at', 'completed_at',
+        ]);
+    }
+
+    private function successMessage(BillPayment $bill): string
+    {
+        return match ($bill->type) {
+            'airtime' => 'Airtime sent successfully.',
+            'data' => 'Data sent successfully.',
+            'electricity' => $bill->token ? "Electricity token: {$bill->token}" : 'Electricity paid successfully.',
+            'cable' => 'Your subscription has been renewed.',
+            default => 'Payment successful.',
+        };
+    }
 }

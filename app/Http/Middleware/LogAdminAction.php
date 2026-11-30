@@ -44,6 +44,7 @@ class LogAdminAction
         'api/admin/card-requests/*',
         'api/admin/cards/*',
         'api/admin/reconciliation/runs/*',
+        'api/admin/bill-payments/*',
         'api/admin/*/export',
         'api/admin/*/*/export',
     ];

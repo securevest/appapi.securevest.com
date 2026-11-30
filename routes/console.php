@@ -30,3 +30,5 @@ Schedule::command('fx:settle-conversions')->everyFiveMinutes()->withoutOverlappi
 Schedule::command('cards:settle-operations')->everyFiveMinutes()->withoutOverlapping();
 
 Schedule::command('reconcile:vfd')->dailyAt('02:30')->withoutOverlapping();
+
+Schedule::command('bills:resolve-pending')->everyFiveMinutes()->withoutOverlapping();

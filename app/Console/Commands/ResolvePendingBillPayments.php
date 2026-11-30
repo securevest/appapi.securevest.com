@@ -2,134 +2,56 @@
 
 namespace App\Console\Commands;
 
+use App\Exceptions\WalletBusyException;
 use App\Models\BillPayment;
-use App\Models\Transaction;
-use App\Models\TransactionCategory;
-use App\Services\ActivityLogger;
-use App\Services\DataStationService;
-use App\Services\TransactionHashService;
+use App\Services\Bills\BillPaymentService;
+use App\Support\WalletLock;
 use Illuminate\Console\Command;
-use Illuminate\Support\Facades\DB;
-use Illuminate\Support\Facades\Http;
-use Illuminate\Support\Str;
+use Illuminate\Support\Facades\Log;
 
+/**
+ * Safety net for bill payments still open a few minutes after they started:
+ *   charging / reserved   ask VFD; the bill was not bought, so the money goes back
+ *   refund_pending        retry sending the money back from the corporate account
+ *   charged (10+ min)     the request died while buying: held for review
+ *
+ * Never touches 'review' bills: those need a person to check the provider.
+ * Reports any waiting for review for over an hour.
+ */
 class ResolvePendingBillPayments extends Command
 {
     protected $signature = 'bills:resolve-pending';
-    protected $description = 'Check DataStation for the real outcome of bill payments left pending due to ambiguous timeouts.';
 
-    public function handle(DataStationService $dataStation): int
+    protected $description = 'Finish bill payments and refunds still waiting for VFD';
+
+    public function handle(BillPaymentService $bills): int
     {
-        // Only check payments old enough that DataStation would have
-        // resolved them one way or another (avoids checking something
-        // that's genuinely still mid-flight seconds ago).
-        $pending = BillPayment::where('status', 'pending')
+        $open = BillPayment::whereIn('status', [BillPayment::CHARGING, BillPayment::RESERVED, BillPayment::REFUND_PENDING, BillPayment::CHARGED])
             ->where('created_at', '<=', now()->subMinutes(2))
+            ->orderBy('id')
+            ->limit(200)
             ->get();
 
-        $this->info("Found {$pending->count()} pending bill payment(s) to resolve.");
-
-        foreach ($pending as $payment) {
-            $this->resolveOne($payment);
+        foreach ($open as $bill) {
+            try {
+                WalletLock::run($bill->user_id, fn () => $bills->settleOpen($bill->fresh()));
+            } catch (WalletBusyException) {
+                // The customer is doing something right now; next run.
+            } catch (\Throwable $e) {
+                report($e);
+            }
         }
+
+        $waiting = BillPayment::where('status', BillPayment::REVIEW)
+            ->where('updated_at', '<=', now()->subHour())
+            ->count();
+
+        if ($waiting > 0) {
+            Log::critical("Bills: {$waiting} bill payment(s) waiting more than an hour for an admin to check the provider");
+        }
+
+        $this->info("Checked {$open->count()} open bill payment(s); {$waiting} waiting for review.");
 
         return self::SUCCESS;
-    }
-
-    private function resolveOne(BillPayment $payment): void
-    {
-        // Query DataStation's own transaction endpoint for this type,
-        // matching by mobile_number/meter_number/smart_card and amount
-        // and timestamp, since we don't have DataStation's internal ID
-        // for a request that never returned successfully to us.
-        $endpoint = match ($payment->type) {
-            'airtime' => 'topup',
-            'data' => 'data',
-            'electricity' => 'billpayment',
-            'cable' => 'cablesub',
-        };
-
-        $response = Http::withHeaders([
-            'Authorization' => 'Token ' . config('services.datastation.token'),
-        ])->get(config('services.datastation.base_url') . "/{$endpoint}/");
-
-        if (!$response->successful()) {
-            $this->warn("Could not reach DataStation to resolve bill_payment #{$payment->id}. Will retry next run.");
-            return;
-        }
-
-        $records = $response->json();
-        $match = collect($records)->first(function ($r) use ($payment) {
-            $recipientField = $r['mobile_number'] ?? $r['meter_number'] ?? $r['smart_card_number'] ?? null;
-            return $recipientField === $payment->recipient
-                && abs((float) ($r['create_date'] ? strtotime($r['create_date']) : 0) - $payment->created_at->timestamp) < 300;
-        });
-
-        if (!$match) {
-            // Still no trace of it on DataStation's side after 2+ minutes —
-            // treat as genuinely failed and refund.
-            $this->refund($payment, 'No matching transaction found on provider side.');
-            return;
-        }
-
-        if (($match['Status'] ?? null) === 'successful') {
-            $payment->forceFill([
-                'status' => 'successful',
-                'provider_reference' => $match['ident'] ?? null,
-                'provider_response' => $match,
-            ])->save();
-
-            ActivityLogger::log(
-                userId: $payment->user_id,
-                action: 'bill_payment_resolved',
-                description: "Pending bill payment #{$payment->id} confirmed successful via reconciliation",
-                metadata: ['bill_payment_id' => $payment->id],
-            );
-        } else {
-            $this->refund($payment, 'Provider confirmed transaction failed.');
-        }
-    }
-
-    private function refund(BillPayment $payment, string $reason): void
-    {
-        DB::transaction(function () use ($payment, $reason) {
-            $user = \App\Models\User::where('id', $payment->user_id)->lockForUpdate()->first();
-            $balanceBefore = $user->ngn_balance;
-            $balanceAfter = $balanceBefore + $payment->amount;
-            $user->forceFill(['ngn_balance' => $balanceAfter])->save();
-
-            $payment->forceFill(['status' => 'failed'])->save();
-
-            $category = TransactionCategory::where('slug', 'bills')->first();
-            $refundTxn = Transaction::create([
-                'reference' => 'REFUND-' . Str::upper(Str::random(12)),
-                'user_id' => $user->id,
-                'transaction_category_id' => $category?->id,
-                'type' => 'credit',
-                'channel' => 'app',
-                'currency' => 'NGN',
-                'amount' => $payment->amount,
-                'fee' => 0,
-                'total_amount' => $payment->amount,
-                'ngn_balance_before' => $balanceBefore,
-                'ngn_balance_after' => $balanceAfter,
-                'usd_balance_before' => $user->usd_balance,
-                'usd_balance_after' => $user->usd_balance,
-                'status' => 'successful',
-                'initiated_at' => now(),
-                'completed_at' => now(),
-                'provider' => 'internal_wallet_transfer',
-                'narration' => "Refund: {$reason}",
-            ]);
-
-            app(TransactionHashService::class)->chainAndSave($refundTxn);
-        });
-
-        ActivityLogger::log(
-            userId: $payment->user_id,
-            action: 'bill_payment_refunded',
-            description: "Pending bill payment #{$payment->id} refunded via reconciliation: {$reason}",
-            metadata: ['bill_payment_id' => $payment->id],
-        );
     }
 }

@@ -4,6 +4,7 @@ use App\Http\Controllers\AccountSecurityController;
 use App\Http\Controllers\Admin\AdminAmlController;
 use App\Http\Controllers\Admin\AdminAuditLogController;
 use App\Http\Controllers\Admin\AdminAuthController;
+use App\Http\Controllers\Admin\AdminBillPaymentsController;
 use App\Http\Controllers\Admin\AdminBillProvidersController;
 use App\Http\Controllers\Admin\AdminCardRequestsController;
 use App\Http\Controllers\Admin\AdminCardsController;
@@ -125,6 +126,7 @@ Route::middleware('app.origin')->group(function () {
 
         // Bills, savings, cards, referrals — read-only
         Route::get('bills/catalog', [BillsController::class, 'catalog']);
+        Route::get('bills/data-plans', [BillsController::class, 'dataPlans']);
         Route::get('bills/beneficiaries', [BillsController::class, 'beneficiaries']);
         Route::get('savings', [SavingsController::class, 'index']);
         Route::get('cards', [VirtualCardController::class, 'index']);
@@ -255,6 +257,11 @@ Route::prefix('admin')->group(function () {
             Route::get('settings', [AdminSettingsController::class, 'index']);
             Route::put('settings/{group}/{key}', [AdminSettingsController::class, 'update'])
                 ->whereIn('group', SettingRules::GROUPS);
+
+            Route::get('bill-payments', [AdminBillPaymentsController::class, 'index']);
+            Route::get('bill-payments/summary', [AdminBillPaymentsController::class, 'summary']);
+            Route::get('bill-payments/{bill}', [AdminBillPaymentsController::class, 'show'])->whereNumber('bill');
+            Route::post('bill-payments/{bill}/resolve', [AdminBillPaymentsController::class, 'resolve'])->whereNumber('bill');
 
             Route::get('bill-providers', [AdminBillProvidersController::class, 'index']);
             Route::post('bill-providers', [AdminBillProvidersController::class, 'store']);
