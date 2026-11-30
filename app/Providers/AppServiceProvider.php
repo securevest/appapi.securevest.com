@@ -77,8 +77,19 @@ class AppServiceProvider extends ServiceProvider
             ];
         });
 
+        // Sign-up. Many Nigerian mobile users share one public IP (carrier NAT),
+        // so the per-IP limit is generous; the per-email limit is what stops
+        // hammering one address. Real abuse (many accounts from one phone) is
+        // a device problem, not an IP one.
         RateLimiter::for('register', function (Request $request) {
-            return Limit::perMinute(3)->by('register|' . $request->ip());
+            $email = Str::lower(trim((string) $request->input('email')));
+
+            return [
+                Limit::perMinute(5)->by('register|' . $email . '|' . $request->ip()),
+                Limit::perHour(20)->by('register-email|' . $email),
+                Limit::perMinute(15)->by('register-ip|' . $request->ip()),
+                Limit::perHour(100)->by('register-ip-hour|' . $request->ip()),
+            ];
         });
 
         // Sending OTPs (SMS/email cost money): per target + per IP. For
