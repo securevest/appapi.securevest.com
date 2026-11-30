@@ -2,6 +2,7 @@
 
 namespace App\Http\Controllers;
 
+use App\Http\Requests\Kyc\VerifyAddressRequest;
 use App\Http\Requests\Kyc\VerifyBvnRequest;
 use App\Http\Requests\Kyc\VerifyNinRequest;
 use App\Http\Requests\Kyc\VerifySelfieRequest;
@@ -10,6 +11,7 @@ use App\Models\User;
 use App\Models\VirtualAccount;
 use App\Services\ActivityLogger;
 use App\Services\CustomerRiskScoringService;
+use App\Services\Kyc\AddressReviewService;
 use App\Services\ReferralRewardService;
 use App\Services\Vfd\VfdClient;
 use App\Support\IdentityMatch;
@@ -27,7 +29,8 @@ use Illuminate\Validation\ValidationException;
  *           POST kyc/verify-selfie  liveness -> face match vs BVN photo -> VFD account opened
  *   Tier 2  POST kyc/verify-nin     VFD NIN lookup -> name (and date of birth) must match
  *                                   the BVN identity -> VFD account upgraded -> Tier 2
- *   Tier 3  address + proof         (next piece)
+ *   Tier 3  POST kyc/verify-address address + proof document -> compliance reviews it
+ *                                   in the dashboard -> VFD account upgraded -> Tier 3
  *
  *   GET kyc/status                  where the customer is, and what's next
  *
@@ -40,6 +43,7 @@ class KycController extends Controller
         private VfdClient $vfd,
         private ReferralRewardService $referrals,
         private CustomerRiskScoringService $risk,
+        private AddressReviewService $addresses,
     ) {}
 
     // ─────────────────────────────────────────────────────────────────────
@@ -70,6 +74,7 @@ class KycController extends Controller
             ] : null,
             'daily_limit' => (int) (config('kyc.daily_limits')[(int) $user->tier] ?? 0),
             'verification_available' => $this->available(),
+            'address_review' => $this->addressReview($user),
         ]);
     }
 
@@ -562,13 +567,22 @@ class KycController extends Controller
         abort(410, 'This step is no longer used. Please update the SecureVest app.');
     }
 
-    public function verifyAddress(Request $request)
+    // ─────────────────────────────────────────────────────────────────────
+    // Tier 3: address + proof -> compliance review
+    // ─────────────────────────────────────────────────────────────────────
+    public function verifyAddress(VerifyAddressRequest $request)
     {
-        if (!$request->user()->nin_verified_at) {
-            throw ValidationException::withMessages(['address_line' => ['Please verify your NIN first.']]);
-        }
+        $user = $request->user();
 
-        abort(503, 'Address verification will be available shortly.');
+        $submission = $this->addresses->submit($user, $request->safe()->except('document'), $request->file('document'), $request);
+
+        return response()->json([
+            'message' => 'Thank you. Our team will review your document, usually within one working day.',
+            'tier' => (int) $user->tier,
+            'next_step' => 'address',
+            'address_review' => $this->addressReview($user),
+            'submission_id' => $submission->id,
+        ], 202);
     }
 
     public function accounts(Request $request)
@@ -601,6 +615,27 @@ class KycController extends Controller
     private function faceKey(int $userId): string
     {
         return 'kyc_face_passed:' . $userId;
+    }
+
+    /** The latest Tier 3 submission as the customer sees it, or null. */
+    private function addressReview(User $user): ?array
+    {
+        if ($user->address_verified_at) {
+            return null;
+        }
+
+        $latest = $this->addresses->latestFor($user);
+
+        if (!$latest) {
+            return null;
+        }
+
+        return [
+            'status' => $latest->status,
+            'submitted_at' => $latest->created_at?->toIso8601String(),
+            'reviewed_at' => $latest->reviewed_at?->toIso8601String(),
+            'rejection_reason' => $latest->status === 'rejected' ? $latest->rejection_reason : null,
+        ];
     }
 
     private function ninKey(int $userId): string

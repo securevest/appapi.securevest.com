@@ -8,6 +8,7 @@ use App\Http\Controllers\Admin\AdminBillPaymentsController;
 use App\Http\Controllers\Admin\AdminBillProvidersController;
 use App\Http\Controllers\Admin\AdminCardRequestsController;
 use App\Http\Controllers\Admin\AdminCardsController;
+use App\Http\Controllers\Admin\AdminKycReviewsController;
 use App\Http\Controllers\Admin\AdminManagementController;
 use App\Http\Controllers\Admin\AdminMfaController;
 use App\Http\Controllers\Admin\AdminPasswordController;
@@ -242,6 +243,14 @@ Route::prefix('admin')->group(function () {
             Route::post('security-events/{securityEvent}/reviewed', [AdminSecurityEventsController::class, 'markReviewed']);
 
             Route::post('cards/{virtualCard}/unfreeze', [AdminCardsController::class, 'unfreeze'])->whereNumber('virtualCard');
+
+            // Tier 3 proof-of-address reviews.
+            Route::get('kyc-reviews', [AdminKycReviewsController::class, 'index']);
+            Route::get('kyc-reviews/summary', [AdminKycReviewsController::class, 'summary']);
+            Route::get('kyc-reviews/{submission}', [AdminKycReviewsController::class, 'show'])->whereNumber('submission');
+            Route::get('kyc-reviews/{submission}/document', [AdminKycReviewsController::class, 'document'])->whereNumber('submission');
+            Route::post('kyc-reviews/{submission}/approve', [AdminKycReviewsController::class, 'approve'])->whereNumber('submission');
+            Route::post('kyc-reviews/{submission}/reject', [AdminKycReviewsController::class, 'reject'])->whereNumber('submission');
 
             Route::get('audit-logs', [AdminAuditLogController::class, 'index']);
             Route::get('audit-logs/export', [AdminAuditLogController::class, 'export']);

@@ -30,6 +30,22 @@ return [
     // How long a passed step stays valid before the next one must be finished.
     'pending_minutes' => 30,
 
+    // ── Tier 3: address + proof, reviewed by compliance ──────────────────
+    // Private disk for proof-of-address documents (S3 in production, same
+    // bucket setup as card KYC). Files are never public; the dashboard
+    // streams them through the API so every view is audited.
+    'documents_disk' => env('KYC_DOCUMENTS_DISK', 's3'),
+    'address_document_max_kb' => 5120,
+    'address_document_max_age_months' => 3,
+
+    'states' => [
+        'Abia', 'Adamawa', 'Akwa Ibom', 'Anambra', 'Bauchi', 'Bayelsa', 'Benue', 'Borno',
+        'Cross River', 'Delta', 'Ebonyi', 'Edo', 'Ekiti', 'Enugu', 'FCT', 'Gombe', 'Imo',
+        'Jigawa', 'Kaduna', 'Kano', 'Katsina', 'Kebbi', 'Kogi', 'Kwara', 'Lagos', 'Nasarawa',
+        'Niger', 'Ogun', 'Ondo', 'Osun', 'Oyo', 'Plateau', 'Rivers', 'Sokoto', 'Taraba',
+        'Yobe', 'Zamfara',
+    ],
+
     // Shown to customers so they can fund their account from any bank app.
     'vfd_bank_name' => 'VFD Microfinance Bank',
     'vfd_nip_code' => '090110',
