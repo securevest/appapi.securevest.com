@@ -17,14 +17,16 @@ class AppServiceProvider extends ServiceProvider
     {
         /*
          * Password policy, used everywhere via Password::defaults()
-         * (registration, password reset, password change). Fixes AUTH-05.
-         * In production: 8+ characters, upper + lower case, a number, a symbol,
-         * and not found in known data breaches (haveibeenpwned range API).
+         * (registration, password reset, password change). Fixes AUTH-05:
+         * 8+ characters, upper + lower case, a number and a symbol.
+         *
+         * The check against known data breaches (haveibeenpwned range API) is
+         * off unless PASSWORD_CHECK_BREACHED=true is set on the server.
          */
         Password::defaults(function () {
             $rule = Password::min(8)->letters()->mixedCase()->numbers()->symbols();
 
-            return $this->app->isProduction() ? $rule->uncompromised() : $rule;
+            return config('passwords.check_breached', false) ? $rule->uncompromised() : $rule;
         });
 
         /*
