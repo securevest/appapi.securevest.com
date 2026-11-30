@@ -11,6 +11,7 @@ use App\Http\Controllers\Admin\AdminCardsController;
 use App\Http\Controllers\Admin\AdminKycReviewsController;
 use App\Http\Controllers\Admin\AdminManagementController;
 use App\Http\Controllers\Admin\AdminMfaController;
+use App\Http\Controllers\Admin\AdminOverviewController;
 use App\Http\Controllers\Admin\AdminPasswordController;
 use App\Http\Controllers\Admin\AdminReconciliationController;
 use App\Http\Controllers\Admin\AdminWalletFreezesController;
@@ -194,6 +195,9 @@ Route::prefix('admin')->group(function () {
     Route::middleware(['auth:sanctum', 'is.admin', 'admin.audit', 'throttle:api-user'])->group(function () {
         Route::post('logout', [AdminAuthController::class, 'logout']);
         Route::get('me', [AdminAuthController::class, 'me']);
+
+        // Overview page: sections depend on the admin's role.
+        Route::get('overview', [AdminOverviewController::class, 'index']);
 
         // Own password and MFA (every role).
         Route::post('password/change/request', [AdminPasswordController::class, 'requestChange']);
