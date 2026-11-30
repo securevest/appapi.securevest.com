@@ -15,6 +15,9 @@ use Illuminate\Support\Str;
  *   electricity  11 discos                        MostCheapest disco IDs
  *   cable TV     GOtv, DStv, StarTimes + 37 packages, DuraPay's prices
  *
+ * Airtime and data providers get the phone prefixes the app uses to detect
+ * the network, unless they already have some.
+ *
  * Safe to run again. A provider that already exists in the same category with
  * the same name keeps its code (the app uses it) and gets its details filled in.
  * Cable packages are matched by name; packages of these providers that are not
@@ -30,6 +33,14 @@ class BillCatalogSeeder extends Seeder
         ['GLO', 2, 'glo'],
         ['AIRTEL', 4, 'airtel'],
         ['9MOBILE', 3, '9mobile'],
+    ];
+
+    /** Phone prefixes the app uses to detect the network. */
+    private const PREFIXES = [
+        'MTN' => ['0703', '0704', '0706', '0707', '0803', '0806', '0810', '0813', '0814', '0816', '0903', '0906', '0913', '0916'],
+        'GLO' => ['0705', '0805', '0807', '0811', '0815', '0905', '0915'],
+        'AIRTEL' => ['0701', '0708', '0802', '0808', '0812', '0901', '0902', '0904', '0907', '0911', '0912'],
+        '9MOBILE' => ['0809', '0817', '0818', '0908', '0909'],
     ];
 
     private const DISCOS = [
@@ -97,8 +108,16 @@ class BillCatalogSeeder extends Seeder
     public function run(): void
     {
         foreach (self::NETWORKS as $i => [$name, $networkId, $code]) {
-            $this->provider('airtime', $name, $code, ['network_id' => $networkId], $i + 1);
-            $this->provider('data', $name, $code, ['network' => $name], $i + 1, $code . '-data');
+            foreach ([
+                $this->provider('airtime', $name, $code, ['network_id' => $networkId], $i + 1),
+                $this->provider('data', $name, $code, ['network' => $name], $i + 1, $code . '-data'),
+            ] as $provider) {
+                $meta = (array) $provider->meta;
+
+                if (empty($meta['prefixes'])) {
+                    $provider->update(['meta' => array_merge($meta, ['prefixes' => self::PREFIXES[$name]])]);
+                }
+            }
         }
 
         foreach (self::DISCOS as $i => [$discoId, $name, $code]) {

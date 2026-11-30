@@ -127,7 +127,9 @@ class BillsController extends Controller
         $this->pins->check($user, $data['pin'], $request);
 
         try {
-            $bill = $this->bills->pay($user, $data, $request->header('X-Idempotency-Key'), $request);
+            // The app sends Idempotency-Key (as for transfers); X-Idempotency-Key also works.
+            $key = $request->header('Idempotency-Key') ?: $request->header('X-Idempotency-Key');
+            $bill = $this->bills->pay($user, $data, $key ? mb_substr((string) $key, 0, 100) : null, $request);
         } catch (WalletBusyException $e) {
             return response()->json(['message' => $e->getMessage()], 429);
         }
