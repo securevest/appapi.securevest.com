@@ -26,6 +26,8 @@ class ReconciliationItem extends Model
             'vfd_balance' => 'decimal:2',
             'difference' => 'decimal:2',
             'in_flight' => 'array',
+            'is_new' => 'boolean',
+            'froze_wallet' => 'boolean',
             'resolved_at' => 'datetime',
         ];
     }

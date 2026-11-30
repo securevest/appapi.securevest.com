@@ -12,6 +12,9 @@ class ReconciliationRun extends Model
     public const FAILED = 'failed';
     public const SKIPPED = 'skipped';
 
+    public const SCOPE_ALL = 'all';
+    public const SCOPE_ACTIVE = 'active';
+
     protected $guarded = ['id'];
 
     protected function casts(): array

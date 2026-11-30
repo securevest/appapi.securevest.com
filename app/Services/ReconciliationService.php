@@ -10,32 +10,47 @@ use App\Models\ReconciliationItem;
 use App\Models\ReconciliationRun;
 use App\Models\SavingsMovement;
 use App\Models\SavingsPlan;
+use App\Models\Transaction;
 use App\Models\TransferOrder;
 use App\Models\User;
 use App\Models\VfdInwardCredit;
 use App\Services\Vfd\VfdClient;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Schema;
-use Illuminate\Support\Facades\Mail;
 use Illuminate\Validation\ValidationException;
 
 /**
- * Compares every customer's Naira wallet with their real VFD account balance.
+ * Compares customers' Naira wallets with their real VFD account balances.
  *
- * The wallet is meant to mirror the VFD account exactly (savings sit in the
- * corporate account, so they are not part of it). A difference while something
- * is still waiting for the bank is "in progress" and usually clears itself;
- * a difference with nothing in flight needs finance.
+ *   scope 'active'  every 30 minutes: customers who logged in or moved money recently
+ *   scope 'all'     every night: every customer, including dormant accounts
  *
- * Also records the corporate account balance next to what SecureVest owes
- * savers, so finance can see the cover.
+ * The wallet should mirror the VFD account exactly (savings sit in the corporate
+ * account, so they are not part of it). A difference while something is still
+ * waiting for the bank is "in progress" and usually clears itself.
+ *
+ * With nothing in flight:
+ *   wallet MORE than VFD  the customer could spend money that is not there:
+ *                         checked a second time, then the wallet is frozen
+ *   VFD MORE than wallet  recorded for finance; nobody is at risk
+ *
+ * A customer who matches again has their earlier open items closed by themselves.
+ * Admins are emailed about new differences and freezes, and get a summary
+ * of every nightly run.
  */
 class ReconciliationService
 {
     /** Pause between VFD calls, so a run never floods VFD. */
     private int $pauseMicroseconds = 100_000;
 
-    public function __construct(private VfdClient $vfd) {}
+    /** @var array<int, array<string, string>> new differences found in this run, for the email */
+    private array $newDifferences = [];
+
+    public function __construct(
+        private VfdClient $vfd,
+        private WalletGuard $guard,
+        private AdminAlerts $alerts,
+    ) {}
 
     public function withoutPause(): self
     {
@@ -45,7 +60,7 @@ class ReconciliationService
     }
 
     /** @throws ValidationException when a run is already going */
-    public function start(string $trigger, ?Admin $admin = null): ReconciliationRun
+    public function start(string $trigger, ?Admin $admin = null, string $scope = ReconciliationRun::SCOPE_ALL): ReconciliationRun
     {
         $busy = ReconciliationRun::whereIn('status', [ReconciliationRun::QUEUED, ReconciliationRun::RUNNING])
             ->where('created_at', '>=', now()->subHours(2))
@@ -58,6 +73,7 @@ class ReconciliationService
         return ReconciliationRun::create([
             'status' => ReconciliationRun::QUEUED,
             'trigger' => $trigger,
+            'scope' => $scope,
             'started_by_admin_id' => $admin?->id,
         ]);
     }
@@ -71,15 +87,13 @@ class ReconciliationService
         }
 
         $run->update(['status' => ReconciliationRun::RUNNING, 'started_at' => now()]);
+        $this->newDifferences = [];
 
-        $counts = ['customers_checked' => 0, 'matched' => 0, 'differences' => 0, 'in_progress' => 0, 'unreachable' => 0];
+        $counts = ['customers_checked' => 0, 'matched' => 0, 'differences' => 0, 'in_progress' => 0, 'unreachable' => 0, 'wallets_frozen' => 0];
         $totals = ['wallet' => '0.00', 'vfd' => '0.00'];
 
         try {
-            User::query()
-                ->whereNotNull('vfd_account_number')
-                ->where('vfd_account_number', '!=', '')
-                ->orderBy('id')
+            $this->customers($run->scope ?? ReconciliationRun::SCOPE_ALL)
                 ->chunkById(200, function ($users) use ($run, &$counts, &$totals) {
                     foreach ($users as $user) {
                         $this->checkCustomer($run, $user, $counts, $totals);
@@ -90,25 +104,30 @@ class ReconciliationService
                     }
                 });
 
-            $corporate = null;
-            $account = (string) config('vfd.corporate_account');
+            $extra = [];
 
-            if ($account !== '') {
-                $enquiry = $this->vfd->accountEnquiry($account);
-                $corporate = ($enquiry['success'] ?? false) ? $this->money($enquiry['account_balance']) : null;
+            if (($run->scope ?? ReconciliationRun::SCOPE_ALL) === ReconciliationRun::SCOPE_ALL) {
+                $account = (string) config('vfd.corporate_account');
+                $corporate = null;
+
+                if ($account !== '') {
+                    $enquiry = $this->vfd->accountEnquiry($account);
+                    $corporate = ($enquiry['success'] ?? false) ? $this->money($enquiry['account_balance']) : null;
+                }
+
+                $extra = [
+                    'corporate_balance' => $corporate,
+                    'savings_liability' => round((float) SavingsPlan::whereIn('status', ['active', 'matured'])
+                        ->where('currency', 'NGN')
+                        ->selectRaw('COALESCE(SUM(saved_amount + interest_earned), 0) as total')
+                        ->value('total'), 2),
+                ];
             }
 
-            $savings = (float) SavingsPlan::whereIn('status', ['active', 'matured'])
-                ->where('currency', 'NGN')
-                ->selectRaw('COALESCE(SUM(saved_amount + interest_earned), 0) as total')
-                ->value('total');
-
-            $run->update($counts + [
+            $run->update($counts + $extra + [
                 'status' => ReconciliationRun::COMPLETED,
                 'total_wallet_ngn' => $totals['wallet'],
                 'total_vfd_ngn' => $totals['vfd'],
-                'corporate_balance' => $corporate,
-                'savings_liability' => round($savings, 2),
                 'finished_at' => now(),
             ]);
         } catch (\Throwable $e) {
@@ -120,14 +139,17 @@ class ReconciliationService
                 'finished_at' => now(),
             ]);
 
+            $this->alerts->send(
+                "Reconciliation #{$run->id} failed",
+                'The wallet-versus-VFD check stopped with an error before it finished.',
+                ['Error' => mb_substr($e->getMessage(), 0, 300), 'Customers checked before it stopped' => $counts['customers_checked']],
+            );
+
             return $run->fresh();
         }
 
         $run = $run->fresh();
-
-        if ($run->differences > 0) {
-            $this->alert($run);
-        }
+        $this->report($run);
 
         return $run;
     }
@@ -150,6 +172,23 @@ class ReconciliationService
 
     // ─────────────────────────────────────────────────────────────────────
 
+    private function customers(string $scope)
+    {
+        $query = User::query()
+            ->whereNotNull('vfd_account_number')
+            ->where('vfd_account_number', '!=', '');
+
+        if ($scope === ReconciliationRun::SCOPE_ACTIVE) {
+            $since = now()->subHours(max(1, (int) config('wallet_guard.active_hours', 48)));
+
+            $query->where(fn ($q) => $q
+                ->where('last_login_at', '>=', $since)
+                ->orWhereIn('id', Transaction::select('user_id')->where('created_at', '>=', $since)));
+        }
+
+        return $query->orderBy('id');
+    }
+
     private function checkCustomer(ReconciliationRun $run, User $user, array &$counts, array &$totals): void
     {
         $counts['customers_checked']++;
@@ -170,6 +209,7 @@ class ReconciliationService
 
         if ($this->kobo($vfd) === $this->kobo($wallet)) {
             $counts['matched']++;
+            $this->closeCleared($run, $user);
 
             return;
         }
@@ -178,7 +218,97 @@ class ReconciliationService
         $outcome = $inFlight ? ReconciliationItem::IN_PROGRESS : ReconciliationItem::DIFFERENCE;
         $counts[$outcome === ReconciliationItem::IN_PROGRESS ? 'in_progress' : 'differences']++;
 
-        $this->item($run, $user, $wallet, $vfd, $outcome, $inFlight ?: null);
+        $item = $this->item($run, $user, $wallet, $vfd, $outcome, $inFlight ?: null);
+
+        if ($outcome === ReconciliationItem::DIFFERENCE && $item->is_new) {
+            $this->newDifferences[$item->id] = [
+                'Customer' => trim(($user->first_name ?? '') . ' ' . ($user->last_name ?? '')) . ' (@' . $user->username . ')',
+                'VFD account' => (string) $user->vfd_account_number,
+                'Wallet' => '₦' . number_format((float) $wallet, 2),
+                'VFD' => '₦' . number_format((float) $vfd, 2),
+                'Action' => $this->kobo($wallet) > $this->kobo($vfd) ? 'Wallet higher' : 'VFD higher',
+            ];
+        }
+
+        if ($outcome === ReconciliationItem::DIFFERENCE && $this->kobo($wallet) > $this->kobo($vfd)) {
+            if ($this->freezeIfConfirmed($user, $item)) {
+                $counts['wallets_frozen']++;
+
+                if (isset($this->newDifferences[$item->id])) {
+                    $this->newDifferences[$item->id]['Action'] = 'Wallet higher: FROZEN';
+                } else {
+                    $this->newDifferences[$item->id] = [
+                        'Customer' => trim(($user->first_name ?? '') . ' ' . ($user->last_name ?? '')) . ' (@' . $user->username . ')',
+                        'VFD account' => (string) $user->vfd_account_number,
+                        'Wallet' => '₦' . number_format((float) $wallet, 2),
+                        'VFD' => '₦' . number_format((float) $vfd, 2),
+                        'Action' => 'Wallet higher: FROZEN',
+                    ];
+                }
+            }
+        }
+    }
+
+    /**
+     * Wallet higher than VFD with nothing in flight. Checked once more with fresh
+     * numbers (a payment may have landed between the two reads), then frozen.
+     */
+    private function freezeIfConfirmed(User $user, ReconciliationItem $item): bool
+    {
+        if (!config('wallet_guard.auto_freeze', true) || $user->wallet_frozen_at !== null) {
+            return false;
+        }
+
+        $threshold = (int) round(((float) config('wallet_guard.freeze_threshold', 1)) * 100);
+        $fresh = $user->fresh();
+
+        if (!$fresh || $this->inFlight($fresh) !== []) {
+            return false;
+        }
+
+        $enquiry = $this->vfd->accountEnquiry((string) $fresh->vfd_account_number);
+
+        if (!($enquiry['success'] ?? false)) {
+            return false;
+        }
+
+        $wallet = $this->money($fresh->ngn_balance);
+        $vfd = $this->money($enquiry['account_balance']);
+
+        if ($this->kobo($wallet) - $this->kobo($vfd) < max(1, $threshold)) {
+            return false;
+        }
+
+        $freeze = $this->guard->freeze(
+            $fresh,
+            'Wallet ₦' . number_format((float) $wallet, 2) . ' is higher than the VFD account ₦' . number_format((float) $vfd, 2)
+                . ' with nothing waiting for the bank (reconciliation run #' . $item->reconciliation_run_id . ').',
+            $item,
+            $wallet,
+            $vfd,
+        );
+
+        if (!$freeze) {
+            return false;
+        }
+
+        $item->forceFill(['froze_wallet' => true])->save();
+
+        return true;
+    }
+
+    /** The customer matches VFD again: earlier open items for them are closed. */
+    private function closeCleared(ReconciliationRun $run, User $user): void
+    {
+        ReconciliationItem::where('user_id', $user->id)
+            ->where('status', 'open')
+            ->where('reconciliation_run_id', '<', $run->id)
+            ->update([
+                'status' => 'resolved',
+                'resolution_notes' => "Matched VFD again in run #{$run->id}.",
+                'resolved_at' => now(),
+                'updated_at' => now(),
+            ]);
     }
 
     /** Anything for this customer still waiting for the bank. */
@@ -203,9 +333,17 @@ class ReconciliationService
         return array_filter($found);
     }
 
-    private function item(ReconciliationRun $run, User $user, string $wallet, ?string $vfd, string $outcome, ?array $inFlight): void
+    private function item(ReconciliationRun $run, User $user, string $wallet, ?string $vfd, string $outcome, ?array $inFlight): ReconciliationItem
     {
-        ReconciliationItem::create([
+        // New = not already open for this customer from an earlier run (so the 30-minute
+        // check does not email about the same customer every half hour).
+        $alreadyOpen = ReconciliationItem::where('user_id', $user->id)
+            ->where('outcome', $outcome)
+            ->where('status', 'open')
+            ->where('reconciliation_run_id', '<', $run->id)
+            ->exists();
+
+        return ReconciliationItem::create([
             'reconciliation_run_id' => $run->id,
             'user_id' => $user->id,
             'vfd_account_number' => (string) $user->vfd_account_number,
@@ -213,33 +351,50 @@ class ReconciliationService
             'vfd_balance' => $vfd,
             'difference' => $vfd === null ? null : $this->fromKobo($this->kobo($vfd) - $this->kobo($wallet)),
             'outcome' => $outcome,
+            'is_new' => !$alreadyOpen,
             'in_flight' => $inFlight,
         ]);
     }
 
-    private function alert(ReconciliationRun $run): void
+    /**
+     * Emails:
+     *   new differences or freezes (any run)          alert straight away
+     *   the nightly full run (scheduled, scope all)   a summary every night, even when all is well
+     */
+    private function report(ReconciliationRun $run): void
     {
-        Log::critical("Reconciliation #{$run->id}: {$run->differences} customer wallet(s) do not match VFD");
+        $nightly = $run->trigger === 'schedule' && $run->scope === ReconciliationRun::SCOPE_ALL;
+        $new = array_values($this->newDifferences);
 
-        $to = config('vfd.alert_email');
-
-        if (!$to) {
+        if ($new === [] && !$nightly) {
             return;
         }
 
-        try {
-            Mail::raw(
-                "Reconciliation #{$run->id} finished at " . $run->finished_at?->format('j M Y H:i') . ".\n\n"
-                . "Customers checked: {$run->customers_checked}\n"
-                . "Wallets that do not match VFD (nothing in flight): {$run->differences}\n"
-                . "Still waiting for the bank: {$run->in_progress}\n"
-                . "VFD did not answer: {$run->unreachable}\n\n"
-                . 'Open the SecureVest dashboard > Reconciliation to see each customer.',
-                fn ($m) => $m->to($to)->subject("SecureVest reconciliation: {$run->differences} difference(s)"),
-            );
-        } catch (\Throwable $e) {
-            report($e);
+        if ($new !== []) {
+            Log::critical("Reconciliation #{$run->id}: " . count($new) . " new difference(s), {$run->wallets_frozen} wallet(s) frozen");
         }
+
+        $subject = $new !== []
+            ? ($run->wallets_frozen > 0 ? "{$run->wallets_frozen} wallet(s) frozen, " : '') . count($new) . ' new wallet difference(s)'
+            : 'Nightly reconciliation: all clear';
+
+        $this->alerts->send(
+            $subject,
+            $new !== []
+                ? 'These customers\' wallets do not match their VFD accounts, with nothing waiting for the bank. A wallet higher than VFD is frozen so the customer cannot spend money that is not there; compliance lifts the freeze from the customer page once it is explained.'
+                : 'Every customer wallet checked tonight matches VFD, or is only waiting for the bank.',
+            [
+                'Run' => '#' . $run->id . ' (' . ($run->scope === ReconciliationRun::SCOPE_ACTIVE ? 'recently active customers' : 'every customer') . ')',
+                'Customers checked' => $run->customers_checked,
+                'Matched' => $run->matched,
+                'Differences (nothing in flight)' => $run->differences,
+                'Wallets frozen this run' => $run->wallets_frozen,
+                'Waiting for the bank' => $run->in_progress,
+                'VFD did not answer' => $run->unreachable,
+            ],
+            $new,
+            $new !== [] ? 'Open the dashboard > Reconciliation to resolve each difference.' : null,
+        );
     }
 
     private function money(mixed $value): string

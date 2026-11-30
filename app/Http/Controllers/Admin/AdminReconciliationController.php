@@ -4,8 +4,11 @@ namespace App\Http\Controllers\Admin;
 
 use App\Http\Controllers\Controller;
 use App\Jobs\RunReconciliation;
+use App\Models\PoolCheck;
 use App\Models\ReconciliationItem;
 use App\Models\ReconciliationRun;
+use App\Models\User;
+use App\Services\PoolCheckService;
 use App\Services\ReconciliationService;
 use Illuminate\Http\Request;
 use Illuminate\Validation\Rule;
@@ -17,6 +20,7 @@ use Illuminate\Validation\Rule;
  *   POST admin/reconciliation/runs                   start one now (runs on the queue)
  *   GET  admin/reconciliation/runs/{run}?outcome=&status=
  *   POST admin/reconciliation/items/{item}/resolve   {notes}
+ *   POST admin/reconciliation/pool-checks            check the corporate account now (no email)
  */
 class AdminReconciliationController extends Controller
 {
@@ -27,16 +31,25 @@ class AdminReconciliationController extends Controller
         return response()->json([
             'runs' => ReconciliationRun::with('startedBy:id,name,email')->orderByDesc('id')->paginate(20),
             'vfd_enabled' => (bool) config('vfd.enabled'),
+            'auto_freeze' => (bool) config('wallet_guard.auto_freeze', true),
+            'frozen_wallets' => User::whereNotNull('wallet_frozen_at')->count(),
+            'pool' => PoolCheck::latest('id')->first(),
+            'pool_history' => PoolCheck::latest('id')->limit(14)->get(),
         ]);
     }
 
     public function start(Request $request)
     {
-        $run = $this->reconciliation->start('admin', $request->user());
+        $run = $this->reconciliation->start('admin', $request->user(), ReconciliationRun::SCOPE_ALL);
 
         RunReconciliation::dispatch($run->id);
 
         return response()->json(['message' => 'Reconciliation started. It takes a few minutes; refresh to see the result.', 'run' => $run], 202);
+    }
+
+    public function poolCheck(PoolCheckService $pool)
+    {
+        return response()->json(['pool' => $pool->run(false)]);
     }
 
     public function show(Request $request, ReconciliationRun $run)

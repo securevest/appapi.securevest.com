@@ -31,5 +31,11 @@ Schedule::command('fx:settle-conversions')->everyFiveMinutes()->withoutOverlappi
 Schedule::command('cards:settle-operations')->everyFiveMinutes()->withoutOverlapping();
 Schedule::command('bills:resolve-pending')->everyFiveMinutes()->withoutOverlapping();
 
-// Daily wallet-versus-VFD check
-Schedule::command('reconcile:vfd')->dailyAt('02:30')->withoutOverlapping();
+// Wallet versus VFD. A wallet higher than its VFD account (nothing in flight) is frozen.
+// Every 30 minutes: customers active in the last 48 hours.
+Schedule::command('reconcile:vfd --active')->everyThirtyMinutes()->withoutOverlapping()->onOneServer();
+// Every night: every customer (catches dormant accounts the 30-minute run skips).
+Schedule::command('reconcile:vfd')->timezone('Africa/Lagos')->dailyAt('03:10')->withoutOverlapping(120)->onOneServer();
+
+// Corporate account versus what SecureVest owes. Daily summary email; alert if short or dropping fast.
+Schedule::command('reconcile:check-pool')->timezone('Africa/Lagos')->dailyAt('07:05')->withoutOverlapping()->onOneServer();

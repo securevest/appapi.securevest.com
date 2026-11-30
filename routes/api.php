@@ -12,6 +12,7 @@ use App\Http\Controllers\Admin\AdminManagementController;
 use App\Http\Controllers\Admin\AdminMfaController;
 use App\Http\Controllers\Admin\AdminPasswordController;
 use App\Http\Controllers\Admin\AdminReconciliationController;
+use App\Http\Controllers\Admin\AdminWalletFreezesController;
 use App\Http\Controllers\Admin\AdminSavingsController;
 use App\Http\Controllers\Admin\AdminScreeningController;
 use App\Http\Controllers\Admin\AdminSecurityEventsController;
@@ -32,6 +33,7 @@ use App\Http\Controllers\TransferController;
 use App\Http\Controllers\VirtualCardController;
 use App\Http\Controllers\Webhooks\VfdWebhookController;
 use App\Http\Middleware\EnsureScreeningCleared;
+use App\Http\Middleware\EnsureWalletNotFrozen;
 use App\Support\SettingRules;
 use Illuminate\Support\Facades\Route;
 
@@ -142,9 +144,9 @@ Route::middleware('app.origin')->group(function () {
             Route::post('cards/{card}/terminate', [VirtualCardController::class, 'terminate'])->whereNumber('card');
         });
 
-        // Money movement: Tier 1 KYC + sanctions screening cleared, ledger check,
-        // idempotency, per-user limit.
-        Route::middleware([EnsureScreeningCleared::class, 'balance.integrity', 'idempotent', 'throttle:transactions'])->group(function () {
+        // Money movement: Tier 1 KYC + sanctions screening cleared, wallet not frozen,
+        // ledger check, idempotency, per-user limit.
+        Route::middleware([EnsureScreeningCleared::class, EnsureWalletNotFrozen::class, 'balance.integrity', 'idempotent', 'throttle:transactions'])->group(function () {
             Route::post('transfer/send', [TransferController::class, 'send']);
             Route::post('transfer/send-to-user', [TransferController::class, 'sendToUser']);
             Route::post('savings', [SavingsController::class, 'store']);
@@ -210,7 +212,14 @@ Route::prefix('admin')->group(function () {
         Route::post('cards/{virtualCard}/freeze', [AdminCardsController::class, 'freeze'])->whereNumber('virtualCard');
 
         // Compliance (MLCO) and super admin.
+        // Frozen wallets: finance and compliance see them; only compliance lifts a freeze.
+        Route::middleware('admin.role:super_admin,finance,compliance')->group(function () {
+            Route::get('wallet-freezes', [AdminWalletFreezesController::class, 'index']);
+            Route::get('users/{user}/wallet-freeze', [AdminWalletFreezesController::class, 'show'])->whereNumber('user');
+        });
+
         Route::middleware('admin.role:super_admin,compliance')->group(function () {
+            Route::post('users/{user}/unfreeze-wallet', [AdminWalletFreezesController::class, 'unfreeze'])->whereNumber('user');
             Route::get('screening/summary', [AdminScreeningController::class, 'summary']);
             Route::get('screening/queue', [AdminScreeningController::class, 'index']);
             Route::get('screening/export', [AdminScreeningController::class, 'export']);
@@ -253,6 +262,7 @@ Route::prefix('admin')->group(function () {
             Route::post('reconciliation/runs', [AdminReconciliationController::class, 'start']);
             Route::get('reconciliation/runs/{run}', [AdminReconciliationController::class, 'show'])->whereNumber('run');
             Route::post('reconciliation/items/{item}/resolve', [AdminReconciliationController::class, 'resolve'])->whereNumber('item');
+            Route::post('reconciliation/pool-checks', [AdminReconciliationController::class, 'poolCheck']);
 
             Route::get('settings', [AdminSettingsController::class, 'index']);
             Route::put('settings/{group}/{key}', [AdminSettingsController::class, 'update'])
