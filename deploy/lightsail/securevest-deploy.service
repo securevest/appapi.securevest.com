@@ -1,0 +1,11 @@
+[Unit]
+Description=SecureVest: deploy the commit tagged production
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=ubuntu
+Group=docker
+ExecStart=/bin/bash /opt/securevest/app/deploy/lightsail/auto-deploy.sh
+TimeoutStartSec=1800

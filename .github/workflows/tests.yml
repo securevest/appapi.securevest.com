@@ -70,97 +70,42 @@ jobs:
       - name: Run tests
         run: php artisan test
 
+  # The server (Lightsail) is never reached from here: SSH stays closed
+  # (VAPT F-09). Passing tests move the "production" tag; the server checks
+  # that tag every minute, deploys it, and publishes the commit it is running
+  # at https://api.securevests.com/release.txt.
   deploy:
     needs: test
     runs-on: ubuntu-latest
     if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    permissions:
+      contents: write
+    concurrency:
+      group: production-deploy
+      cancel-in-progress: false
 
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
 
-      - name: Generate web deployment package
+      - name: Release this commit to production
         run: |
-          zip -r deploy.zip . \
-            -x "docker-compose.yml" \
-            -x "Dockerfile.local" \
-            -x ".git/*" \
-            -x ".github/*" \
-            -x "node_modules/*" \
-            -x "tests/*" \
-            -x ".env*"
+          git tag -f production "$GITHUB_SHA"
+          git push -f origin refs/tags/production
 
-      - name: Deploy web to Elastic Beanstalk
-        uses: einaregilsson/beanstalk-deploy@v22
-        with:
-          aws_access_key: ${{ secrets.AWS_ACCESS_KEY_ID }}
-          aws_secret_key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
-          application_name: securevest-backend
-          environment_name: securevest-production
-          region: eu-west-2
-          version_label: ${{ github.sha }}
-          deployment_package: deploy.zip
-
-      - name: Wait for deployment to settle
-        run: sleep 30
-
-      - name: Configure AWS credentials
-        uses: aws-actions/configure-aws-credentials@v4
-        with:
-          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
-          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
-          aws-region: eu-west-2
-
-      # SSH to the servers is closed (VAPT F-09). Commands run through
-      # AWS Session Manager instead; no SSH key is needed or stored.
-      - name: Run database migrations on production (via Session Manager)
+      - name: Wait for the server to deploy it
         run: |
-          INSTANCE_ID=$(aws ec2 describe-instances \
-            --filters "Name=tag:elasticbeanstalk:environment-name,Values=securevest-production" "Name=instance-state-name,Values=running" \
-            --query "Reservations[0].Instances[0].InstanceId" --output text)
-          echo "Production instance: $INSTANCE_ID"
-
-          CMD_ID=$(aws ssm send-command \
-            --instance-ids "$INSTANCE_ID" \
-            --document-name "AWS-RunShellScript" \
-            --comment "SecureVest migrate ${{ github.sha }}" \
-            --parameters 'commands=["sudo docker exec $(sudo docker ps -q -n 1) php artisan migrate --force"]' \
-            --query "Command.CommandId" --output text)
-
-          aws ssm wait command-executed --command-id "$CMD_ID" --instance-id "$INSTANCE_ID" || true
-
-          STATUS=$(aws ssm get-command-invocation --command-id "$CMD_ID" --instance-id "$INSTANCE_ID" --query "Status" --output text)
-          aws ssm get-command-invocation --command-id "$CMD_ID" --instance-id "$INSTANCE_ID" --query "StandardOutputContent" --output text
-          aws ssm get-command-invocation --command-id "$CMD_ID" --instance-id "$INSTANCE_ID" --query "StandardErrorContent" --output text
-
-          echo "Migration status: $STATUS"
-          [ "$STATUS" = "Success" ]
-
-      # The worker runs queued jobs and the scheduler (AML monitoring,
-      # risk scoring, ledger integrity). It is built from Dockerfile.worker.
-      - name: Generate worker deployment package
-        run: |
-          cp Dockerfile.worker Dockerfile
-          zip -r deploy-worker.zip . \
-            -x "deploy.zip" \
-            -x "docker-compose.yml" \
-            -x "Dockerfile.local" \
-            -x ".git/*" \
-            -x ".github/*" \
-            -x "node_modules/*" \
-            -x "tests/*" \
-            -x ".env*"
-
-      - name: Deploy worker to Elastic Beanstalk
-        uses: einaregilsson/beanstalk-deploy@v22
-        with:
-          aws_access_key: ${{ secrets.AWS_ACCESS_KEY_ID }}
-          aws_secret_key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
-          application_name: securevest-backend
-          environment_name: securevest-worker
-          region: eu-west-2
-          version_label: ${{ github.sha }}-worker
-          deployment_package: deploy-worker.zip
+          for i in $(seq 1 60); do
+            RUNNING=$(curl -fs "https://api.securevests.com/release.txt?t=$(date +%s)" | tr -d '[:space:]' || true)
+            echo "Server is running: ${RUNNING:-unknown}"
+            if [ "$RUNNING" = "$GITHUB_SHA" ]; then
+              echo "Deployed."
+              exit 0
+            fi
+            sleep 15
+          done
+          echo "The server did not deploy $GITHUB_SHA within 15 minutes. Check /opt/securevest/deploy.log on the server."
+          exit 1
 
       - name: Check the API is up
         run: |

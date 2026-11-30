@@ -1,0 +1,10 @@
+[Unit]
+Description=SecureVest: check for a new production release every minute
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=1min
+Unit=securevest-deploy.service
+
+[Install]
+WantedBy=timers.target
