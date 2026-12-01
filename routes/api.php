@@ -102,10 +102,8 @@ Route::middleware('app.origin')->group(function () {
         Route::get('security', [SecurityCenterController::class, 'show']);
         Route::post('security/sign-out-others', [SecurityCenterController::class, 'signOutOthers'])->middleware('throttle:pin');
 
-        // My Profile. Changing email needs a trusted device.
+        // My Profile (read-only)
         Route::get('profile', [ProfileController::class, 'show']);
-        Route::post('profile/email/start', [ProfileController::class, 'startEmailChange'])->middleware(['throttle:pin', EnsureDeviceTrusted::class]);
-        Route::post('profile/email/confirm', [ProfileController::class, 'confirmEmailChange'])->middleware(['throttle:pin', EnsureDeviceTrusted::class]);
 
         // Customer Service Center
         Route::get('support/contacts', [SupportController::class, 'contacts']);

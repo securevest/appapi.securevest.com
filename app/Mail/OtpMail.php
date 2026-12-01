@@ -24,7 +24,6 @@ class OtpMail extends Mailable implements ShouldQueue
         $subject = match ($this->purpose) {
             'email_verification' => 'Verify your email — SecureVest',
             'password_reset' => 'Reset your password — SecureVest',
-            'email_change' => 'Confirm your new email — SecureVest',
             default => 'Your SecureVest verification code',
         };
 
