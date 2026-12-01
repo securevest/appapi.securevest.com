@@ -32,6 +32,7 @@ use App\Http\Controllers\KycController;
 use App\Http\Controllers\NotificationController;
 use App\Http\Controllers\ReferralController;
 use App\Http\Controllers\SavingsController;
+use App\Http\Controllers\SecurityCenterController;
 use App\Http\Controllers\TransactionController;
 use App\Http\Controllers\TransferController;
 use App\Http\Controllers\VirtualCardController;
@@ -90,6 +91,10 @@ Route::middleware('app.origin')->group(function () {
             Route::post('kyc/verify-address', [KycController::class, 'verifyAddress']);
         });
         Route::get('wallet/accounts', [KycController::class, 'accounts']);
+
+        // Security Center
+        Route::get('security', [SecurityCenterController::class, 'show']);
+        Route::post('security/sign-out-others', [SecurityCenterController::class, 'signOutOthers'])->middleware('throttle:pin');
 
         // In-app notifications
         Route::get('notifications', [NotificationController::class, 'index']);
