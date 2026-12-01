@@ -12,7 +12,7 @@ use Illuminate\Validation\Rules\Password;
 use Illuminate\Validation\ValidationException;
 
 /**
- * Security changes:
+ * Security changes::
  *  - changePassword() enforces the password policy (Password::defaults) and
  *    rejects reusing the current password — AUTH-05.
  *  - changePin() rejects reusing the current PIN and clears any PIN lockout
