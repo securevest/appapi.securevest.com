@@ -48,6 +48,8 @@ class LogAdminAction
         'api/admin/wallet-freezes',
         'api/admin/kyc-reviews',
         'api/admin/kyc-reviews/*',
+        'api/admin/support-tickets',
+        'api/admin/support-tickets/*',
         'api/admin/*/export',
         'api/admin/*/*/export',
     ];

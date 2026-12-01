@@ -19,6 +19,7 @@ use App\Http\Controllers\Admin\AdminSavingsController;
 use App\Http\Controllers\Admin\AdminScreeningController;
 use App\Http\Controllers\Admin\AdminSecurityEventsController;
 use App\Http\Controllers\Admin\AdminSettingsController;
+use App\Http\Controllers\Admin\AdminSupportTicketsController;
 use App\Http\Controllers\Admin\AdminSystemController;
 use App\Http\Controllers\Admin\AdminUserController;
 use App\Http\Controllers\Auth\AuthController;
@@ -34,6 +35,7 @@ use App\Http\Controllers\NotificationController;
 use App\Http\Controllers\ReferralController;
 use App\Http\Controllers\SavingsController;
 use App\Http\Controllers\SecurityCenterController;
+use App\Http\Controllers\SupportController;
 use App\Http\Controllers\TransactionController;
 use App\Http\Controllers\TransferController;
 use App\Http\Controllers\VirtualCardController;
@@ -97,6 +99,14 @@ Route::middleware('app.origin')->group(function () {
         // Security Center
         Route::get('security', [SecurityCenterController::class, 'show']);
         Route::post('security/sign-out-others', [SecurityCenterController::class, 'signOutOthers'])->middleware('throttle:pin');
+
+        // Customer Service Center
+        Route::get('support/contacts', [SupportController::class, 'contacts']);
+        Route::get('support/tickets', [SupportController::class, 'index']);
+        Route::post('support/tickets', [SupportController::class, 'store'])->middleware('throttle:10,60');
+        Route::get('support/tickets/{reference}', [SupportController::class, 'show']);
+        Route::post('support/tickets/{reference}/reply', [SupportController::class, 'reply'])->middleware('throttle:30,1');
+        Route::post('support/tickets/{reference}/close', [SupportController::class, 'close']);
 
         // In-app notifications
         Route::get('notifications', [NotificationController::class, 'index']);
@@ -315,6 +325,18 @@ Route::prefix('admin')->group(function () {
             Route::post('bill-providers/{provider}/plans', [AdminBillProvidersController::class, 'storePlan']);
             Route::put('bill-plans/{plan}', [AdminBillProvidersController::class, 'updatePlan']);
             Route::delete('bill-plans/{plan}', [AdminBillProvidersController::class, 'destroyPlan']);
+        });
+
+        // Customer complaints: support answers; compliance can read.
+        Route::middleware('admin.role:super_admin,support,compliance')->group(function () {
+            Route::get('support-tickets', [AdminSupportTicketsController::class, 'index']);
+            Route::get('support-tickets/summary', [AdminSupportTicketsController::class, 'summary']);
+            Route::get('support-tickets/{ticket}', [AdminSupportTicketsController::class, 'show'])->whereNumber('ticket');
+        });
+        Route::middleware('admin.role:super_admin,support')->group(function () {
+            Route::post('support-tickets/{ticket}/reply', [AdminSupportTicketsController::class, 'reply'])->whereNumber('ticket');
+            Route::post('support-tickets/{ticket}/status', [AdminSupportTicketsController::class, 'status'])->whereNumber('ticket');
+            Route::post('support-tickets/{ticket}/assign', [AdminSupportTicketsController::class, 'assign'])->whereNumber('ticket');
         });
 
         // Card operations.
