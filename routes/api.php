@@ -27,6 +27,7 @@ use App\Http\Controllers\Auth\AuthController;
 use App\Http\Controllers\Auth\OtpController;
 use App\Http\Controllers\Auth\PasswordResetController;
 use App\Http\Controllers\Auth\PinController;
+use App\Http\Controllers\Auth\PinResetController;
 use App\Http\Controllers\BillsController;
 use App\Http\Controllers\CurrencyConversionController;
 use App\Http\Controllers\DeviceVerificationController;
@@ -86,6 +87,12 @@ Route::middleware('app.origin')->group(function () {
         // PIN
         Route::post('pin/create', [PinController::class, 'create'])->middleware('throttle:pin');
         Route::post('pin/verify', [PinController::class, 'verify'])->middleware('throttle:pin');
+
+        // Forgot PIN: password, email code, and a selfie on verified accounts.
+        Route::post('pin/forgot/start', [PinResetController::class, 'start'])->middleware('throttle:pin');
+        Route::post('pin/forgot/verify', [PinResetController::class, 'verify'])->middleware('throttle:pin');
+        Route::post('pin/forgot/selfie', [PinResetController::class, 'selfie'])->middleware('throttle:kyc');
+        Route::post('pin/forgot/reset', [PinResetController::class, 'reset'])->middleware('throttle:pin');
 
         // KYC with VFD (paid third-party calls)
         Route::get('kyc/status', [KycController::class, 'status']);
