@@ -41,6 +41,7 @@ use App\Http\Controllers\SecurityCenterController;
 use App\Http\Controllers\SupportController;
 use App\Http\Controllers\ProfileController;
 use App\Http\Controllers\PromoController;
+use App\Http\Controllers\PushTokenController;
 use App\Http\Controllers\AccountClosureController;
 use App\Http\Controllers\TransactionController;
 use App\Http\Controllers\TransferController;
@@ -179,6 +180,8 @@ Route::middleware('app.origin')->group(function () {
 
         // New-device check: selfie matched against the BVN photo.
         Route::get('device/status', [DeviceVerificationController::class, 'status']);
+        Route::post('device/push-token', [PushTokenController::class, 'store'])->middleware('throttle:30,1');
+        Route::delete('device/push-token', [PushTokenController::class, 'destroy']);
         Route::post('device/verify-selfie', [DeviceVerificationController::class, 'verifySelfie'])->middleware('throttle:kyc');
 
         // Bills, savings, cards, referrals — read-only
