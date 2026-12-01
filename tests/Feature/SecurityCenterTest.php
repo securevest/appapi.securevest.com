@@ -52,7 +52,7 @@ class SecurityCenterTest extends TestCase
         $user = $this->customer();
         $token = $user->createToken('phone')->plainTextToken;
 
-        Device::create(['user_id' => $user->id, 'device_id' => 'abc', 'platform' => 'ios', 'device_model' => 'iPhone 15', 'last_used_at' => now()]);
+        Device::create(['user_id' => $user->id, 'device_id' => 'abc', 'platform' => 'ios', 'device_model' => 'iPhone16,1', 'last_used_at' => now()]);
 
         ActivityLogger::log(userId: $user->id, action: 'login', description: 'Signed in');
         ActivityLogger::log(userId: $user->id, action: 'new_device_login', description: 'New device');
@@ -63,7 +63,7 @@ class SecurityCenterTest extends TestCase
             ->assertJsonPath('pin_set', true)
             ->assertJsonPath('tier', 1)
             ->assertJsonPath('active_sessions', 1)
-            ->assertJsonPath('devices.0.name', 'iPhone 15')
+            ->assertJsonPath('devices.0.name', 'iPhone 15 Pro')
             ->assertJsonCount(2, 'activity')
             ->assertJsonPath('activity.0.label', 'Signed in on a new device')
             ->assertJsonPath('activity.0.warning', true)
