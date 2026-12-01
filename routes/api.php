@@ -29,6 +29,7 @@ use App\Http\Controllers\BillsController;
 use App\Http\Controllers\CurrencyConversionController;
 use App\Http\Controllers\DevToolsController;
 use App\Http\Controllers\KycController;
+use App\Http\Controllers\NotificationController;
 use App\Http\Controllers\ReferralController;
 use App\Http\Controllers\SavingsController;
 use App\Http\Controllers\TransactionController;
@@ -89,6 +90,12 @@ Route::middleware('app.origin')->group(function () {
             Route::post('kyc/verify-address', [KycController::class, 'verifyAddress']);
         });
         Route::get('wallet/accounts', [KycController::class, 'accounts']);
+
+        // In-app notifications
+        Route::get('notifications', [NotificationController::class, 'index']);
+        Route::get('notifications/unread-count', [NotificationController::class, 'unreadCount']);
+        Route::post('notifications/read-all', [NotificationController::class, 'readAll']);
+        Route::post('notifications/{id}/read', [NotificationController::class, 'read'])->whereNumber('id');
 
         // Transfers — read-only
         Route::get('transfer/banks', [TransferController::class, 'banks']);

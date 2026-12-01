@@ -7,9 +7,11 @@ use App\Http\Requests\Kyc\VerifyBvnRequest;
 use App\Http\Requests\Kyc\VerifyNinRequest;
 use App\Http\Requests\Kyc\VerifySelfieRequest;
 use App\Models\KycVerification;
+use App\Models\UserNotification;
 use App\Models\User;
 use App\Models\VirtualAccount;
 use App\Services\ActivityLogger;
+use App\Services\CustomerNotifier;
 use App\Services\CustomerRiskScoringService;
 use App\Services\Kyc\AddressReviewService;
 use App\Services\ReferralRewardService;
@@ -399,6 +401,9 @@ class KycController extends Controller
             metadata: ['liveness' => $face['liveness'] ?? null, 'similarity' => $face['similarity'] ?? null],
         );
 
+        CustomerNotifier::send($user->id, UserNotification::KYC, "You're verified",
+            'Your identity is confirmed and your account number is ready. You are on Tier 1.');
+
         // Referral reward is paid when the referred customer completes Tier 1.
         try {
             $this->referrals->handleKycCompleted($user);
@@ -528,6 +533,9 @@ class KycController extends Controller
         } catch (\Throwable $e) {
             report($e);
         }
+
+        CustomerNotifier::send($user->id, UserNotification::KYC, "You're on Tier 2",
+            'Your NIN is verified. Your daily limit is now ' . CustomerNotifier::money($this->limits->dailyLimit(2)) . '.');
 
         return response()->json([
             'message' => 'Your NIN is verified. You are now on Tier 2.',

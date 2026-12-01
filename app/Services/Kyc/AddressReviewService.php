@@ -7,6 +7,8 @@ use App\Models\KycAddressSubmission;
 use App\Models\KycVerification;
 use App\Models\User;
 use App\Services\ActivityLogger;
+use App\Services\CustomerNotifier;
+use App\Models\UserNotification;
 use App\Services\CustomerRiskScoringService;
 use App\Services\Vfd\VfdClient;
 use Illuminate\Http\Request;
@@ -226,6 +228,9 @@ class AddressReviewService
             report($e);
         }
 
+        CustomerNotifier::send($user->id, UserNotification::KYC, "You're on Tier 3",
+            'Your address is verified. You now have our highest limits.');
+
         return $submission->fresh(['user', 'reviewer']);
     }
 
@@ -252,6 +257,9 @@ class AddressReviewService
             'submission_id' => $submission->id,
             'admin_id' => $admin->id,
         ], $request->ip());
+
+        CustomerNotifier::send($user->id, UserNotification::KYC, 'Proof of address not accepted',
+            $reason . ' You can send a new document from Account limits.');
 
         ActivityLogger::log(
             userId: $user->id,
