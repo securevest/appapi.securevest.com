@@ -37,6 +37,7 @@ use App\Http\Controllers\ReferralController;
 use App\Http\Controllers\SavingsController;
 use App\Http\Controllers\SecurityCenterController;
 use App\Http\Controllers\SupportController;
+use App\Http\Controllers\ProfileController;
 use App\Http\Controllers\TransactionController;
 use App\Http\Controllers\TransferController;
 use App\Http\Controllers\VirtualCardController;
@@ -100,6 +101,11 @@ Route::middleware('app.origin')->group(function () {
         // Security Center
         Route::get('security', [SecurityCenterController::class, 'show']);
         Route::post('security/sign-out-others', [SecurityCenterController::class, 'signOutOthers'])->middleware('throttle:pin');
+
+        // My Profile. Changing email needs a trusted device.
+        Route::get('profile', [ProfileController::class, 'show']);
+        Route::post('profile/email/start', [ProfileController::class, 'startEmailChange'])->middleware(['throttle:pin', EnsureDeviceTrusted::class]);
+        Route::post('profile/email/confirm', [ProfileController::class, 'confirmEmailChange'])->middleware(['throttle:pin', EnsureDeviceTrusted::class]);
 
         // Customer Service Center
         Route::get('support/contacts', [SupportController::class, 'contacts']);

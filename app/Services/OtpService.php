@@ -26,7 +26,8 @@ class OtpService
 
         $code = (string) random_int(100000, 999999);
 
-        Log::info("Sending OTP for user {$user->id}, purpose: {$purpose}, code: {$code}");
+        // Never log the code itself: anyone who can read the logs could sign in.
+        Log::info("Sending OTP for user {$user->id}, purpose: {$purpose}");
 
         $user->forceFill([
             'otp_code' => Hash::make($code),
@@ -104,8 +105,6 @@ class OtpService
         $secondsSinceSent = $sentAt->diffInSeconds(now());
 
         if ($secondsSinceSent < self::RESEND_COOLDOWN_SECONDS) {
-            $wait = self::RESEND_COOLDOWN_SECONDS - $secondsSinceSent;
-
             throw ValidationException::withMessages([
                 'code' => ["Please wait for few seconds before requesting."],
             ]);
