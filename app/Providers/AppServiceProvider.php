@@ -109,15 +109,23 @@ class AppServiceProvider extends ServiceProvider
 
         // Sending OTPs (SMS/email cost money): per target + per IP. For
         // authenticated "request-otp" routes, also per user.
+        // Each kind of code (login, PIN change, password change...) has its own
+        // per-minute limit, so asking for a PIN-change code doesn't block a
+        // password-change code straight after. OtpService still keeps a 30s
+        // gap between codes for the same account.
         RateLimiter::for('otp-send', function (Request $request) {
             $target = Str::lower((string) ($request->input('email') ?? $request->input('identifier') ?? ''));
+            $kind = $request->path() . '|' . (string) $request->input('purpose', '');
+            $wait = $this->tooMany('Please wait a minute before asking for another code.');
+
             $limits = [
-                Limit::perMinute(1)->by('otp-send|' . $target . '|' . ($request->user()?->id ?? 'guest')), // matches the 30s cooldown
-                Limit::perMinute(10)->by('otp-send-ip|' . $request->ip()), // stop one IP farming OTPs across many emails
+                Limit::perMinute(2)->by('otp-send|' . $kind . '|' . $target . '|' . ($request->user()?->id ?? 'guest'))->response($wait),
+                Limit::perMinute(10)->by('otp-send-ip|' . $request->ip())->response($wait), // stop one IP farming OTPs across many emails
             ];
 
             if ($request->user()) {
-                $limits[] = Limit::perHour(10)->by('otp-send-user|' . $request->user()->id);
+                $limits[] = Limit::perHour(15)->by('otp-send-user|' . $request->user()->id)
+                    ->response($this->tooMany('You have asked for a lot of codes. Please try again in an hour.'));
             }
 
             return $limits;
@@ -125,7 +133,8 @@ class AppServiceProvider extends ServiceProvider
 
         // Transaction PIN checks and PIN/password changes: per user.
         RateLimiter::for('pin', function (Request $request) {
-            return Limit::perMinute(5)->by('pin|' . $this->userKey($request));
+            return Limit::perMinute(5)->by('pin|' . $this->userKey($request))
+                ->response($this->tooMany('Too many tries. Please wait a minute and try again.'));
         });
 
         // Money movement (transfers, bills, savings, cards): per user.
@@ -192,5 +201,11 @@ class AppServiceProvider extends ServiceProvider
         return $user
             ? class_basename($user) . ':' . $user->getAuthIdentifier()
             : 'ip:' . $request->ip();
+    }
+
+    /** A readable 429 instead of Laravel's "Too Many Attempts.". */
+    private function tooMany(string $message): \Closure
+    {
+        return fn (Request $request, array $headers) => response()->json(['message' => $message], 429, $headers);
     }
 }
