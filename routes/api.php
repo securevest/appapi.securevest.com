@@ -20,6 +20,7 @@ use App\Http\Controllers\Admin\AdminScreeningController;
 use App\Http\Controllers\Admin\AdminSecurityEventsController;
 use App\Http\Controllers\Admin\AdminSettingsController;
 use App\Http\Controllers\Admin\AdminSupportTicketsController;
+use App\Http\Controllers\Admin\AdminSupportSettingsController;
 use App\Http\Controllers\Admin\AdminSystemController;
 use App\Http\Controllers\Admin\AdminUserController;
 use App\Http\Controllers\Auth\AuthController;
@@ -326,6 +327,10 @@ Route::prefix('admin')->group(function () {
             Route::put('bill-plans/{plan}', [AdminBillProvidersController::class, 'updatePlan']);
             Route::delete('bill-plans/{plan}', [AdminBillProvidersController::class, 'destroyPlan']);
         });
+
+        // Support contacts shown in the app: super admin changes them.
+        Route::get('support-settings', [AdminSupportSettingsController::class, 'show'])->middleware('admin.role:super_admin,finance,support');
+        Route::put('support-settings', [AdminSupportSettingsController::class, 'update'])->middleware('admin.role:super_admin');
 
         // Customer complaints: support answers; compliance can read.
         Route::middleware('admin.role:super_admin,support,compliance')->group(function () {

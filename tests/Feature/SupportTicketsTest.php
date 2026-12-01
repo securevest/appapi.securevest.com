@@ -70,16 +70,52 @@ class SupportTicketsTest extends TestCase
         ], $overrides))->assertCreated()->json('ticket.reference');
     }
 
-    public function test_contacts_come_from_config(): void
+    public function test_contacts_start_with_the_defaults(): void
     {
-        config(['support.email' => 'help@test.com', 'support.whatsapp' => '2348000000000']);
         Sanctum::actingAs($this->customer());
 
         $this->getJson('/api/support/contacts')
             ->assertOk()
-            ->assertJsonPath('email', 'help@test.com')
-            ->assertJsonPath('whatsapp', '2348000000000')
+            ->assertJsonPath('email', 'support@securevests.com')
+            ->assertJsonPath('phone', '08168208565')
+            ->assertJsonPath('whatsapp', '08038232080')
+            ->assertJsonPath('whatsapp_link', 'https://wa.me/2348038232080')
+            ->assertJsonPath('hours', '24hrs')
             ->assertJsonFragment(['key' => 'transaction']);
+    }
+
+    public function test_super_admin_changes_contacts_and_the_app_sees_them(): void
+    {
+        Sanctum::actingAs($this->admin('super_admin'));
+
+        $this->putJson('/api/admin/support-settings', [
+            'phone' => '08011112222',
+            'whatsapp' => '',
+            'hours' => 'Mon to Sat, 8am to 8pm',
+        ])->assertOk()->assertJsonPath('contacts.phone', '08011112222');
+
+        Sanctum::actingAs($this->customer());
+        $this->getJson('/api/support/contacts')
+            ->assertOk()
+            ->assertJsonPath('phone', '08011112222')
+            ->assertJsonPath('whatsapp', null)
+            ->assertJsonPath('whatsapp_link', null)
+            ->assertJsonPath('hours', 'Mon to Sat, 8am to 8pm')
+            ->assertJsonPath('email', 'support@securevests.com');
+    }
+
+    public function test_contact_rules(): void
+    {
+        Sanctum::actingAs($this->admin('super_admin'));
+
+        $this->putJson('/api/admin/support-settings', ['phone' => '12345'])->assertStatus(422)->assertJsonValidationErrors('phone');
+        $this->putJson('/api/admin/support-settings', ['email' => 'not-an-email'])->assertStatus(422)->assertJsonValidationErrors('email');
+        $this->putJson('/api/admin/support-settings', ['email' => '', 'phone' => '', 'whatsapp' => ''])->assertStatus(422);
+
+        // Support can see the contacts but not change them.
+        Sanctum::actingAs($this->admin('support'));
+        $this->getJson('/api/admin/support-settings')->assertOk();
+        $this->putJson('/api/admin/support-settings', ['hours' => '9 to 5'])->assertForbidden();
     }
 
     public function test_customer_opens_a_ticket_and_sees_it(): void

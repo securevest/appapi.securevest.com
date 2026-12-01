@@ -1,25 +1,31 @@
 <?php
 
+/*
+ * Customer Service Center.
+ *
+ * The contact details customers see (email, phone, WhatsApp, hours) are set
+ * by admins in the dashboard (Settings > Support contacts) and kept in
+ * support_settings. The values below are only the starting defaults.
+ */
 return [
+    'defaults' => [
+        'email' => 'support@securevests.com',
+        'phone' => '08168208565',
+        'whatsapp' => '08038232080',
+        'hours' => '24hrs',
+    ],
 
-    // Shown in the app's Customer Service Center. Leave a value empty to hide it.
-    'email' => env('SUPPORT_EMAIL', 'support@securevests.com'),
-    'phone' => env('SUPPORT_PHONE', ''),
-    'whatsapp' => env('SUPPORT_WHATSAPP', ''),
-    'hours' => env('SUPPORT_HOURS', 'Monday to Friday, 9am to 5pm'),
-
-    // A customer can have this many complaints open at once.
+    // Complaints a customer can have open at once.
     'max_open_tickets' => 5,
 
     'categories' => [
         'transaction' => 'A transfer or payment',
-        'funding' => 'Funding my wallet',
+        'funding' => 'Adding money',
         'savings' => 'Savings',
-        'bills' => 'Airtime, data or bills',
-        'cards' => 'Cards',
+        'bills' => 'Airtime, data and bills',
+        'cards' => 'Dollar cards',
         'verification' => 'Verification and limits',
-        'account' => 'My account or sign-in',
+        'account' => 'My account',
         'other' => 'Something else',
     ],
-
 ];

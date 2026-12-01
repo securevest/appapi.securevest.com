@@ -5,6 +5,7 @@ namespace App\Http\Controllers;
 use App\Models\SupportTicket;
 use App\Models\SupportTicketMessage;
 use App\Services\ActivityLogger;
+use App\Services\Support\SupportContacts;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\Rule;
@@ -13,7 +14,7 @@ use Illuminate\Validation\ValidationException;
 /**
  * Customer Service Center.
  *
- *   GET  support/contacts                    email, phone, WhatsApp, hours, categories
+ *   GET  support/contacts                    email, phone, WhatsApp, hours (set in the dashboard), categories
  *   GET  support/tickets                     the customer's complaints, newest first
  *   POST support/tickets                     {category, subject, message, transaction_reference?}
  *   GET  support/tickets/{reference}         one complaint with its messages
@@ -22,13 +23,9 @@ use Illuminate\Validation\ValidationException;
  */
 class SupportController extends Controller
 {
-    public function contacts()
+    public function contacts(SupportContacts $contacts)
     {
-        return response()->json([
-            'email' => config('support.email') ?: null,
-            'phone' => config('support.phone') ?: null,
-            'whatsapp' => config('support.whatsapp') ?: null,
-            'hours' => config('support.hours') ?: null,
+        return response()->json($contacts->forCustomer() + [
             'categories' => collect(config('support.categories'))
                 ->map(fn ($label, $key) => ['key' => $key, 'label' => $label])
                 ->values(),
