@@ -172,6 +172,7 @@ Route::middleware('app.origin')->group(function () {
         Route::get('bills/catalog', [BillsController::class, 'catalog']);
         Route::get('bills/data-plans', [BillsController::class, 'dataPlans']);
         Route::get('bills/beneficiaries', [BillsController::class, 'beneficiaries']);
+        Route::get('savings/rates', [SavingsController::class, 'rates']);
         Route::get('savings', [SavingsController::class, 'index']);
         Route::get('cards', [VirtualCardController::class, 'index']);
         Route::get('cards/{card}/transactions', [VirtualCardController::class, 'transactions'])->whereNumber('card')->middleware('throttle:lookups');

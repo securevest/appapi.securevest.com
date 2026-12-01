@@ -40,6 +40,35 @@ class SavingsController extends Controller
         return response()->json(['plans' => $plans]);
     }
 
+    /**
+     * The rates and limits the app shows before a plan is created, straight
+     * from what finance set in Settings, so the app's sums match what the
+     * server will pay.
+     */
+    public function rates()
+    {
+        $tiers = [
+            [7, 60, 'fixed_tier_1_rate', 15.0],
+            [61, 180, 'fixed_tier_2_rate', 16.0],
+            [181, 364, 'fixed_tier_3_rate', 17.0],
+            [365, 1000, 'fixed_tier_4_rate', 18.0],
+        ];
+
+        return response()->json([
+            'fixed_tiers' => array_map(fn ($t) => [
+                'min_days' => $t[0],
+                'max_days' => $t[1],
+                'rate' => $this->settings->get($t[2], $t[3]),
+            ], $tiers),
+            'flexi_rate' => $this->settings->get('flexi_interest_rate', 15.0),
+            'withholding_tax_rate' => $this->settings->get('withholding_tax_rate', 10.0),
+            'early_withdrawal_penalty_rate' => $this->settings->get('fixed_early_withdrawal_penalty_rate', 0.0),
+            'fixed_min_amount' => $this->settings->get('fixed_min_amount', 5000.0),
+            'target_min_amount' => $this->settings->get('target_min_amount', 1000.0),
+            'flexi_min_amount' => $this->settings->get('flexi_min_amount', 0.0),
+        ]);
+    }
+
     public function store(CreateSavingsPlanRequest $request)
     {
         $user = $request->user();
