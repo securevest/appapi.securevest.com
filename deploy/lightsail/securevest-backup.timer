@@ -1,0 +1,11 @@
+[Unit]
+Description=SecureVest: run the backup every night at 01:30 UTC (02:30 Lagos)
+
+[Timer]
+OnCalendar=*-*-* 01:30:00 UTC
+Persistent=true
+RandomizedDelaySec=5min
+Unit=securevest-backup.service
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,10 @@
+[Unit]
+Description=SecureVest: nightly encrypted backup
+After=docker.service
+
+[Service]
+Type=oneshot
+User=ubuntu
+Group=docker
+ExecStart=/bin/bash /opt/securevest/app/deploy/lightsail/backup.sh
+TimeoutStartSec=3600
