@@ -38,6 +38,7 @@ use App\Http\Controllers\SavingsController;
 use App\Http\Controllers\SecurityCenterController;
 use App\Http\Controllers\SupportController;
 use App\Http\Controllers\ProfileController;
+use App\Http\Controllers\AccountClosureController;
 use App\Http\Controllers\TransactionController;
 use App\Http\Controllers\TransferController;
 use App\Http\Controllers\VirtualCardController;
@@ -104,6 +105,10 @@ Route::middleware('app.origin')->group(function () {
 
         // My Profile (read-only)
         Route::get('profile', [ProfileController::class, 'show']);
+
+        // Close Account: only from a trusted device.
+        Route::get('account/close', [AccountClosureController::class, 'check']);
+        Route::post('account/close', [AccountClosureController::class, 'close'])->middleware(['throttle:pin', EnsureDeviceTrusted::class]);
 
         // Customer Service Center
         Route::get('support/contacts', [SupportController::class, 'contacts']);
