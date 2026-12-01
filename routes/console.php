@@ -29,6 +29,9 @@ Schedule::command('vfd:process-inward-credits')->everyFiveMinutes()->withoutOver
 Schedule::command('transfers:sweep-fees')->everyFiveMinutes()->withoutOverlapping();
 Schedule::command('fx:settle-conversions')->everyFiveMinutes()->withoutOverlapping();
 Schedule::command('cards:settle-operations')->everyFiveMinutes()->withoutOverlapping();
+
+// Dollar card charges, declines and refunds (no Swychr webhook): alert the customer.
+Schedule::command('cards:sync-activity')->everyFiveMinutes()->withoutOverlapping()->onOneServer();
 Schedule::command('bills:resolve-pending')->everyFiveMinutes()->withoutOverlapping();
 
 // Wallet versus VFD. A wallet higher than its VFD account (nothing in flight) is frozen.
