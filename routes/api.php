@@ -108,6 +108,7 @@ Route::middleware('app.origin')->group(function () {
 
         // Security Center
         Route::get('security', [SecurityCenterController::class, 'show']);
+        Route::get('security/activity', [SecurityCenterController::class, 'activity']);
         Route::post('security/sign-out-others', [SecurityCenterController::class, 'signOutOthers'])->middleware('throttle:pin');
 
         // My Profile (read-only)

@@ -13,7 +13,8 @@ use Illuminate\Http\Request;
 /**
  * The customer's Security Center.
  *
- *   GET  security                  status, devices and recent security activity
+ *   GET  security                  status, devices and the last few security events
+ *   GET  security/activity?page=N  all security events, 20 a page, newest first
  *   POST security/sign-out-others  ends every session except this one
  */
 class SecurityCenterController extends Controller
@@ -30,12 +31,17 @@ class SecurityCenterController extends Controller
         'password_reset' => 'Password reset',
         'pin_created' => 'Transaction PIN created',
         'pin_changed' => 'Transaction PIN changed',
+        'pin_reset' => 'PIN reset with Forgot PIN',
         'pin_locked_out' => 'PIN locked after wrong attempts',
         'account_locked' => 'Account locked',
         'account_unlocked' => 'Account unlocked',
         'signed_out_other_devices' => 'Signed out of other devices',
         'device_verified' => 'New device confirmed with a selfie',
     ];
+
+    private const RECENT = 5;
+    private const PAGE = 20;
+    private const COLUMNS = ['id', 'action', 'ip_address', 'device_id', 'created_at'];
 
     /** Warnings get a different look in the app. */
     private const WARNINGS = [
@@ -68,24 +74,11 @@ class SecurityCenterController extends Controller
                 'first_seen_at' => $d->created_at?->toIso8601String(),
             ]);
 
-        $deviceNames = Device::where('user_id', $user->id)->get(['id', 'device_model', 'platform'])
-            ->mapWithKeys(fn (Device $d) => [$d->id => DeviceName::for($d)]);
         $trust = app(DeviceTrust::class);
 
-        $activity = ActivityLog::where('user_id', $user->id)
-            ->whereIn('action', array_keys(self::ACTIVITY))
-            ->latest('id')
-            ->limit(20)
-            ->get(['id', 'action', 'ip_address', 'device_id', 'created_at'])
-            ->map(fn (ActivityLog $log) => [
-                'id' => $log->id,
-                'action' => $log->action,
-                'label' => self::ACTIVITY[$log->action] ?? $log->action,
-                'warning' => in_array($log->action, self::WARNINGS, true),
-                'device' => $log->device_id ? ($deviceNames[$log->device_id] ?? null) : null,
-                'ip_address' => $log->ip_address,
-                'created_at' => $log->created_at?->toIso8601String(),
-            ]);
+        // The last few here; the rest on the Security activity page.
+        $recent = $this->activityQuery($user->id)->limit(self::RECENT + 1)->get(self::COLUMNS);
+        $activity = $this->present($recent->take(self::RECENT), $user->id);
 
         return response()->json([
             'pin_set' => (bool) $user->pin,
@@ -97,7 +90,48 @@ class SecurityCenterController extends Controller
             'device_verification_required' => $trust->needsCheck($user, $trust->current($request)),
             'devices' => $devices,
             'activity' => $activity,
+            'activity_has_more' => $recent->count() > self::RECENT,
         ]);
+    }
+
+    public function activity(Request $request)
+    {
+        $user = $request->user();
+        $page = max(1, (int) $request->query('page', 1));
+
+        $rows = $this->activityQuery($user->id)
+            ->skip(($page - 1) * self::PAGE)
+            ->limit(self::PAGE + 1)
+            ->get(self::COLUMNS);
+
+        return response()->json([
+            'activity' => $this->present($rows->take(self::PAGE), $user->id),
+            'page' => $page,
+            'has_more' => $rows->count() > self::PAGE,
+        ]);
+    }
+
+    private function activityQuery(int $userId)
+    {
+        return ActivityLog::where('user_id', $userId)
+            ->whereIn('action', array_keys(self::ACTIVITY))
+            ->latest('id');
+    }
+
+    private function present($logs, int $userId)
+    {
+        $deviceNames = Device::where('user_id', $userId)->get(['id', 'device_model', 'platform'])
+            ->mapWithKeys(fn (Device $d) => [$d->id => DeviceName::for($d)]);
+
+        return $logs->map(fn (ActivityLog $log) => [
+            'id' => $log->id,
+            'action' => $log->action,
+            'label' => self::ACTIVITY[$log->action] ?? $log->action,
+            'warning' => in_array($log->action, self::WARNINGS, true),
+            'device' => $log->device_id ? ($deviceNames[$log->device_id] ?? null) : null,
+            'ip_address' => $log->ip_address,
+            'created_at' => $log->created_at?->toIso8601String(),
+        ])->values();
     }
 
     public function signOutOthers(Request $request)
