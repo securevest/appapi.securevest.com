@@ -6,6 +6,8 @@ use App\Models\ActivityLog;
 use App\Models\Device;
 use App\Services\ActivityLogger;
 use App\Services\CustomerNotifier;
+use App\Services\DeviceTrust;
+use App\Support\DeviceName;
 use Illuminate\Http\Request;
 
 /**
@@ -32,6 +34,7 @@ class SecurityCenterController extends Controller
         'account_locked' => 'Account locked',
         'account_unlocked' => 'Account unlocked',
         'signed_out_other_devices' => 'Signed out of other devices',
+        'device_verified' => 'New device confirmed with a selfie',
     ];
 
     /** Warnings get a different look in the app. */
@@ -56,7 +59,8 @@ class SecurityCenterController extends Controller
             ->get()
             ->map(fn (Device $d) => [
                 'id' => $d->id,
-                'name' => self::deviceName($d),
+                'name' => DeviceName::for($d),
+                'trusted' => (bool) $d->is_trusted,
                 'platform' => $d->platform,
                 'os_version' => $d->os_version,
                 'app_version' => $d->app_version,
@@ -64,7 +68,9 @@ class SecurityCenterController extends Controller
                 'first_seen_at' => $d->created_at?->toIso8601String(),
             ]);
 
-        $deviceNames = Device::where('user_id', $user->id)->pluck('device_model', 'id');
+        $deviceNames = Device::where('user_id', $user->id)->get(['id', 'device_model', 'platform'])
+            ->mapWithKeys(fn (Device $d) => [$d->id => DeviceName::for($d)]);
+        $trust = app(DeviceTrust::class);
 
         $activity = ActivityLog::where('user_id', $user->id)
             ->whereIn('action', array_keys(self::ACTIVITY))
@@ -88,50 +94,10 @@ class SecurityCenterController extends Controller
             'email_verified' => (bool) $user->email_verified_at,
             'tier' => (int) $user->tier,
             'active_sessions' => $user->tokens()->count(),
+            'device_verification_required' => $trust->needsCheck($user, $trust->current($request)),
             'devices' => $devices,
             'activity' => $activity,
         ]);
-    }
-
-    /** Apple's model codes ("iPhone16,1") as the names people know. */
-    private const IPHONES = [
-        'iPhone12,1' => 'iPhone 11', 'iPhone12,3' => 'iPhone 11 Pro', 'iPhone12,5' => 'iPhone 11 Pro Max', 'iPhone12,8' => 'iPhone SE (2nd generation)',
-        'iPhone13,1' => 'iPhone 12 mini', 'iPhone13,2' => 'iPhone 12', 'iPhone13,3' => 'iPhone 12 Pro', 'iPhone13,4' => 'iPhone 12 Pro Max',
-        'iPhone14,2' => 'iPhone 13 Pro', 'iPhone14,3' => 'iPhone 13 Pro Max', 'iPhone14,4' => 'iPhone 13 mini', 'iPhone14,5' => 'iPhone 13',
-        'iPhone14,6' => 'iPhone SE (3rd generation)', 'iPhone14,7' => 'iPhone 14', 'iPhone14,8' => 'iPhone 14 Plus',
-        'iPhone15,2' => 'iPhone 14 Pro', 'iPhone15,3' => 'iPhone 14 Pro Max', 'iPhone15,4' => 'iPhone 15', 'iPhone15,5' => 'iPhone 15 Plus',
-        'iPhone16,1' => 'iPhone 15 Pro', 'iPhone16,2' => 'iPhone 15 Pro Max',
-        'iPhone17,1' => 'iPhone 16 Pro', 'iPhone17,2' => 'iPhone 16 Pro Max', 'iPhone17,3' => 'iPhone 16', 'iPhone17,4' => 'iPhone 16 Plus', 'iPhone17,5' => 'iPhone 16e',
-        'iPhone18,1' => 'iPhone 17 Pro', 'iPhone18,2' => 'iPhone 17 Pro Max', 'iPhone18,3' => 'iPhone 17', 'iPhone18,4' => 'iPhone Air',
-        'iPhone19,2' => 'iPhone 18 Pro',
-    ];
-
-    private static function deviceName(Device $device): string
-    {
-        $model = trim((string) $device->device_model);
-
-        if ($model === '') {
-            return match (strtolower((string) $device->platform)) {
-                'ios' => 'iPhone',
-                'android' => 'Android phone',
-                default => 'Unknown device',
-            };
-        }
-
-        if (isset(self::IPHONES[$model])) {
-            return self::IPHONES[$model];
-        }
-
-        if (in_array($model, ['x86_64', 'arm64', 'i386'], true)) {
-            return 'iPhone Simulator';
-        }
-
-        // A newer iPhone code not in the list yet.
-        if (str_starts_with($model, 'iPhone') && str_contains($model, ',')) {
-            return 'iPhone';
-        }
-
-        return $model;
     }
 
     public function signOutOthers(Request $request)

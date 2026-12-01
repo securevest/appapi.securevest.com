@@ -27,6 +27,7 @@ use App\Http\Controllers\Auth\PasswordResetController;
 use App\Http\Controllers\Auth\PinController;
 use App\Http\Controllers\BillsController;
 use App\Http\Controllers\CurrencyConversionController;
+use App\Http\Controllers\DeviceVerificationController;
 use App\Http\Controllers\DevToolsController;
 use App\Http\Controllers\KycController;
 use App\Http\Controllers\NotificationController;
@@ -38,6 +39,7 @@ use App\Http\Controllers\TransferController;
 use App\Http\Controllers\VirtualCardController;
 use App\Http\Controllers\Webhooks\VfdWebhookController;
 use App\Http\Middleware\EnsureScreeningCleared;
+use App\Http\Middleware\EnsureDeviceTrusted;
 use App\Http\Middleware\EnsureWalletNotFrozen;
 use App\Support\SettingRules;
 use Illuminate\Support\Facades\Route;
@@ -136,11 +138,15 @@ Route::middleware('app.origin')->group(function () {
         Route::post('account/password/request-otp', [AccountSecurityController::class, 'requestPasswordChangeOtp'])
             ->middleware('throttle:otp-send');
         Route::post('account/password/change', [AccountSecurityController::class, 'changePassword'])
-            ->middleware('throttle:pin');
+            ->middleware(['throttle:pin', EnsureDeviceTrusted::class]);
         Route::post('account/pin/request-otp', [AccountSecurityController::class, 'requestPinChangeOtp'])
             ->middleware('throttle:otp-send');
         Route::post('account/pin/change', [AccountSecurityController::class, 'changePin'])
-            ->middleware('throttle:pin');
+            ->middleware(['throttle:pin', EnsureDeviceTrusted::class]);
+
+        // New-device check: selfie matched against the BVN photo.
+        Route::get('device/status', [DeviceVerificationController::class, 'status']);
+        Route::post('device/verify-selfie', [DeviceVerificationController::class, 'verifySelfie'])->middleware('throttle:kyc');
 
         // Bills, savings, cards, referrals — read-only
         Route::get('bills/catalog', [BillsController::class, 'catalog']);
@@ -152,7 +158,7 @@ Route::middleware('app.origin')->group(function () {
         Route::get('referrals', [ReferralController::class, 'show']);
 
         // USD virtual cards: profile and card controls (no money moves here).
-        Route::middleware([EnsureScreeningCleared::class, 'throttle:pin'])->group(function () {
+        Route::middleware([EnsureScreeningCleared::class, EnsureDeviceTrusted::class, 'throttle:pin'])->group(function () {
             Route::post('cards/profile', [VirtualCardController::class, 'profile'])->middleware('throttle:kyc');
             Route::post('cards/{card}/reveal', [VirtualCardController::class, 'reveal'])->whereNumber('card');
             Route::post('cards/{card}/freeze', [VirtualCardController::class, 'freeze'])->whereNumber('card');
@@ -162,7 +168,7 @@ Route::middleware('app.origin')->group(function () {
 
         // Money movement: Tier 1 KYC + sanctions screening cleared, wallet not frozen,
         // ledger check, idempotency, per-user limit.
-        Route::middleware([EnsureScreeningCleared::class, EnsureWalletNotFrozen::class, 'balance.integrity', 'idempotent', 'throttle:transactions'])->group(function () {
+        Route::middleware([EnsureScreeningCleared::class, EnsureWalletNotFrozen::class, EnsureDeviceTrusted::class, 'balance.integrity', 'idempotent', 'throttle:transactions'])->group(function () {
             Route::post('transfer/send', [TransferController::class, 'send']);
             Route::post('transfer/send-to-user', [TransferController::class, 'sendToUser']);
             Route::post('savings', [SavingsController::class, 'store']);

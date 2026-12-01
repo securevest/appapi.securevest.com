@@ -12,6 +12,7 @@ use App\Models\User;
 use App\Models\VirtualAccount;
 use App\Services\ActivityLogger;
 use App\Services\CustomerNotifier;
+use App\Services\DeviceTrust;
 use App\Services\CustomerRiskScoringService;
 use App\Services\Kyc\AddressReviewService;
 use App\Services\ReferralRewardService;
@@ -400,6 +401,16 @@ class KycController extends Controller
             request: $request,
             metadata: ['liveness' => $face['liveness'] ?? null, 'similarity' => $face['similarity'] ?? null],
         );
+
+        // The selfie was taken on this phone, so it is trusted from now on.
+        try {
+            $device = app(DeviceTrust::class)->current($request);
+            if ($device) {
+                app(DeviceTrust::class)->trust($device);
+            }
+        } catch (\Throwable $e) {
+            report($e);
+        }
 
         CustomerNotifier::send($user->id, UserNotification::KYC, "You're verified",
             'Your identity is confirmed and your account number is ready. You are on Tier 1.');

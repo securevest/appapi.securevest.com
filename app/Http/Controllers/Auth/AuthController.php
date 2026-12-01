@@ -9,10 +9,13 @@ use App\Http\Requests\Auth\VerifyLoginOtpRequest;
 use App\Mail\NewDeviceLoginMail;
 use App\Models\Device;
 use App\Models\User;
+use App\Models\UserNotification;
 use App\Services\ActivityLogger;
+use App\Services\CustomerNotifier;
 use App\Services\DeviceService;
 use App\Services\OtpService;
 use App\Services\SecurityEvents;
+use App\Support\DeviceName;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Hash;
@@ -56,6 +59,9 @@ class AuthController extends Controller
             $user->forceFill(['referral_code' => User::generateReferralCode($user->username)])->save();
 
             $device = DeviceService::upsert($user->id, $validated, $request);
+
+            // The phone used to sign up is the customer's own.
+            $device->forceFill(['is_trusted' => true])->save();
 
             ActivityLogger::log(
                 userId: $user->id,
@@ -185,6 +191,17 @@ class AuthController extends Controller
 
         $device = DeviceService::upsert($user->id, $validated, $request);
 
+        // A new phone on a verified account must pass a selfie check before
+        // it can move money (DeviceVerificationController). Tier 0 accounts
+        // have no BVN photo to match and cannot move money anyway.
+        $needsCheck = $isNewDevice && (int) $user->tier >= 1;
+
+        if ($isNewDevice) {
+            $device->forceFill(['is_trusted' => !$needsCheck])->save();
+        }
+
+        $deviceName = DeviceName::for($device);
+
         $user->forceFill(['last_login_at' => now()])->save();
 
         ActivityLogger::log(
@@ -199,7 +216,7 @@ class AuthController extends Controller
             ActivityLogger::log(
                 userId: $user->id,
                 action: 'new_device_login',
-                description: "Login from a new device: {$device->device_model} ({$device->platform})",
+                description: "Login from a new device: {$deviceName} ({$device->platform})",
                 request: $request,
                 deviceId: $device->id,
             );
@@ -207,7 +224,7 @@ class AuthController extends Controller
             SecurityEvents::record(
                 $user,
                 'new_device_login',
-                "Login from a new device: {$device->device_model} ({$device->platform}) at IP {$request->ip()}",
+                "Login from a new device: {$deviceName} ({$device->platform}) at IP {$request->ip()}",
                 $request,
                 $device->id,
                 oncePerWindow: false,
@@ -217,7 +234,7 @@ class AuthController extends Controller
                 Mail::to($user->email)->send(
                     new NewDeviceLoginMail(
                         user: $user,
-                        deviceModel: $device->device_model ?? 'Unknown device',
+                        deviceModel: $deviceName,
                         platform: $device->platform ?? 'unknown',
                         ipAddress: $request->ip(),
                         loginAt: now(),
@@ -226,6 +243,10 @@ class AuthController extends Controller
             } catch (\Throwable $e) {
                 report($e);
             }
+
+            CustomerNotifier::send($user->id, 'security', 'New device signed in',
+                "Your account was signed in on a {$deviceName}. If this was not you, change your password now."
+                . ($needsCheck ? ' That device cannot move money until a selfie check is passed on it.' : ''));
         }
 
         $tokenName = $validated['device_id'] ?? 'auth_token';
@@ -235,6 +256,7 @@ class AuthController extends Controller
             'message' => 'Login successful',
             'user' => $user,
             'token' => $token,
+            'device_verification_required' => $needsCheck,
         ]);
     }
 
