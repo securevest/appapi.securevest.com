@@ -21,6 +21,7 @@ use App\Http\Controllers\Admin\AdminSecurityEventsController;
 use App\Http\Controllers\Admin\AdminSettingsController;
 use App\Http\Controllers\Admin\AdminSupportTicketsController;
 use App\Http\Controllers\Admin\AdminSupportSettingsController;
+use App\Http\Controllers\Admin\AdminPromoBannersController;
 use App\Http\Controllers\Admin\AdminSystemController;
 use App\Http\Controllers\Admin\AdminUserController;
 use App\Http\Controllers\Auth\AuthController;
@@ -39,6 +40,7 @@ use App\Http\Controllers\SavingsController;
 use App\Http\Controllers\SecurityCenterController;
 use App\Http\Controllers\SupportController;
 use App\Http\Controllers\ProfileController;
+use App\Http\Controllers\PromoController;
 use App\Http\Controllers\AccountClosureController;
 use App\Http\Controllers\TransactionController;
 use App\Http\Controllers\TransferController;
@@ -110,6 +112,9 @@ Route::middleware('app.origin')->group(function () {
         Route::get('security', [SecurityCenterController::class, 'show']);
         Route::get('security/activity', [SecurityCenterController::class, 'activity']);
         Route::post('security/sign-out-others', [SecurityCenterController::class, 'signOutOthers'])->middleware('throttle:pin');
+
+        // Home screen banners
+        Route::get('promos', [PromoController::class, 'index']);
 
         // My Profile (read-only)
         Route::get('profile', [ProfileController::class, 'show']);
@@ -349,6 +354,14 @@ Route::prefix('admin')->group(function () {
         // Support contacts shown in the app: super admin changes them.
         Route::get('support-settings', [AdminSupportSettingsController::class, 'show'])->middleware('admin.role:super_admin,finance,support');
         Route::put('support-settings', [AdminSupportSettingsController::class, 'update'])->middleware('admin.role:super_admin');
+
+        // Home screen banners: super admin.
+        Route::middleware('admin.role:super_admin')->group(function () {
+            Route::get('promo-banners', [AdminPromoBannersController::class, 'index']);
+            Route::post('promo-banners', [AdminPromoBannersController::class, 'store']);
+            Route::put('promo-banners/{banner}', [AdminPromoBannersController::class, 'update'])->whereNumber('banner');
+            Route::delete('promo-banners/{banner}', [AdminPromoBannersController::class, 'destroy'])->whereNumber('banner');
+        });
 
         // Customer complaints: support answers; compliance can read.
         Route::middleware('admin.role:super_admin,support,compliance')->group(function () {
