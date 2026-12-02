@@ -194,7 +194,8 @@ class AuthController extends Controller
         // A new phone on a verified account must pass a selfie check before
         // it can move money (DeviceVerificationController). Tier 0 accounts
         // have no BVN photo to match and cannot move money anyway.
-        $needsCheck = $isNewDevice && (int) $user->tier >= 1;
+        // Test mode (testers while VFD is off) skips the selfie check.
+        $needsCheck = $isNewDevice && (int) $user->tier >= 1 && !$user->inTestMode();
 
         if ($isNewDevice) {
             $device->forceFill(['is_trusted' => !$needsCheck])->save();
@@ -278,7 +279,12 @@ class AuthController extends Controller
 
     public function me(Request $request)
     {
-        return response()->json(['user' => $request->user()]);
+        $user = $request->user();
+
+        return response()->json([
+            'user' => $user,
+            'test_mode' => $user->inTestMode(),
+        ]);
     }
 
     public function resendLoginOtp(Request $request)

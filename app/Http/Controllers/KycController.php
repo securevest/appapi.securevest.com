@@ -74,7 +74,7 @@ class KycController extends Controller
                 'account_name' => $user->vfd_account_name,
             ] : null,
             'daily_limit' => (int) $this->limits->dailyLimit((int) $user->tier),
-            'verification_available' => $this->available(),
+            'verification_available' => $this->available($user),
             'address_review' => $this->addressReview($user),
         ]);
     }
@@ -133,7 +133,7 @@ class KycController extends Controller
             'remaining_today' => max(0, round($daily - $spent, 2)),
             'next_step' => $this->nextStep($user),
             'address_review' => $review,
-            'verification_available' => $this->available(),
+            'verification_available' => $this->available($user),
             'tiers' => $tiers,
         ]);
     }
@@ -143,13 +143,18 @@ class KycController extends Controller
     // ─────────────────────────────────────────────────────────────────────
     public function verifyBvn(VerifyBvnRequest $request)
     {
-        $this->ensureAvailable();
-
         $user = $request->user();
+        $this->ensureAvailable($user);
+
         $data = $request->validated();
 
         if ($user->bvn_verified_at) {
             throw ValidationException::withMessages(['bvn' => ['Your BVN is already verified.']]);
+        }
+
+        // Test mode (testers only, while VFD is off): any details pass.
+        if ($user->inTestMode()) {
+            return $this->testBvn($user, $data);
         }
 
         // One BVN, one SecureVest customer.
@@ -241,9 +246,8 @@ class KycController extends Controller
     // ─────────────────────────────────────────────────────────────────────
     public function verifySelfie(VerifySelfieRequest $request)
     {
-        $this->ensureAvailable();
-
         $user = $request->user();
+        $this->ensureAvailable($user);
 
         if ($user->bvn_verified_at) {
             throw ValidationException::withMessages(['selfie' => ['Your identity is already verified.']]);
@@ -251,10 +255,14 @@ class KycController extends Controller
 
         $pending = Cache::get($this->bvnKey($user->id));
 
-        if (!is_array($pending)) {
+        if (!is_array($pending) || (!$user->inTestMode() && empty($pending['bvn']))) {
             throw ValidationException::withMessages([
                 'selfie' => ['Your BVN step has expired. Please enter your BVN again.'],
             ]);
+        }
+
+        if ($user->inTestMode()) {
+            return $this->testSelfie($request, $user, $pending);
         }
 
         $lock = Cache::lock('kyc:' . $user->id, 180);
@@ -456,7 +464,11 @@ class KycController extends Controller
             throw ValidationException::withMessages(['nin' => ['Your NIN is already verified.']]);
         }
 
-        $this->ensureAvailable();
+        $this->ensureAvailable($user);
+
+        if ($user->inTestMode()) {
+            return $this->testNin($request, $user);
+        }
 
         if (!$user->vfd_account_number) {
             Log::error('KYC NIN: Tier 1 customer has no VFD account number', ['user_id' => $user->id]);
@@ -650,6 +662,10 @@ class KycController extends Controller
     {
         $user = $request->user();
 
+        if ($user->inTestMode()) {
+            return $this->testAddress($request, $user);
+        }
+
         $submission = $this->addresses->submit($user, $request->safe()->except('document'), $request->file('document'), $request);
 
         return response()->json([
@@ -671,16 +687,151 @@ class KycController extends Controller
     // ─────────────────────────────────────────────────────────────────────
     // Helpers
     // ─────────────────────────────────────────────────────────────────────
-    private function available(): bool
+    private function available(?User $user = null): bool
     {
+        if ($user && $user->inTestMode()) {
+            return true;
+        }
+
         return (bool) config('vfd.enabled') && $this->vfd->kycConfigured();
     }
 
-    private function ensureAvailable(): void
+    private function ensureAvailable(?User $user = null): void
     {
-        if (!$this->available()) {
+        if (!$this->available($user)) {
             abort(503, 'Identity verification is temporarily unavailable. Please try again later.');
         }
+    }
+
+    // ─────────────────────────────────────────────────────────────────────
+    // Test mode: testers only, while VFD is off. Nothing is sent to VFD,
+    // nothing is recorded as a real check, no referral reward is paid and
+    // no risk score is made.
+    // ─────────────────────────────────────────────────────────────────────
+    private function testBvn(User $user, array $data)
+    {
+        Cache::put($this->bvnKey($user->id), [
+            'test' => true,
+            'first_name' => $data['first_name'],
+            'middle_name' => null,
+            'last_name' => $data['last_name'],
+            'date_of_birth' => $data['date_of_birth'],
+            'gender' => null,
+        ], now()->addMinutes((int) config('kyc.pending_minutes')));
+
+        return response()->json([
+            'message' => 'BVN confirmed. Now take a selfie to finish.',
+            'next_step' => 'selfie',
+            'first_name' => $data['first_name'],
+            'last_name' => $data['last_name'],
+            'expires_in' => (int) config('kyc.pending_minutes') * 60,
+        ]);
+    }
+
+    private function testSelfie(Request $request, User $user, array $pending)
+    {
+        DB::transaction(function () use ($user, $pending) {
+            $locked = User::whereKey($user->id)->lockForUpdate()->firstOrFail();
+
+            // A made-up 10-digit number starting 99, never a real VFD account.
+            $number = '99' . str_pad((string) $locked->id, 8, '0', STR_PAD_LEFT);
+            $name = trim($this->properCase($pending['first_name']) . ' ' . $this->properCase($pending['last_name']));
+
+            $locked->forceFill([
+                'first_name' => $this->properCase($pending['first_name']) ?: $locked->first_name,
+                'last_name' => $this->properCase($pending['last_name']) ?: $locked->last_name,
+                'date_of_birth' => $pending['date_of_birth'],
+                'bvn_verified_at' => now(),
+                'tier' => max((int) $locked->tier, 1),
+                'vfd_account_number' => $number,
+                'vfd_account_name' => $name,
+                'vfd_account_created_at' => now(),
+            ])->save();
+
+            VirtualAccount::updateOrCreate(
+                ['user_id' => $locked->id, 'bank_code' => config('kyc.vfd_nip_code')],
+                [
+                    'bank_name' => config('kyc.vfd_bank_name'),
+                    'account_number' => $number,
+                    'account_name' => $name,
+                    'provider' => 'test',
+                    'provider_reference' => null,
+                    'provider_response' => ['test' => true],
+                    'status' => 'active',
+                    'failure_reason' => null,
+                ],
+            );
+        });
+
+        Cache::forget($this->bvnKey($user->id));
+        Cache::forget($this->faceKey($user->id));
+
+        $user->refresh();
+
+        ActivityLogger::log(
+            userId: $user->id,
+            action: 'kyc_tier1_completed',
+            description: 'TEST MODE: Tier 1 completed without VFD',
+            request: $request,
+        );
+
+        CustomerNotifier::send($user->id, UserNotification::KYC, "You're verified",
+            'Test mode: your test account is ready. You are on Tier 1.');
+
+        return response()->json([
+            'message' => 'Your identity is verified and your SecureVest account is ready.',
+            'tier' => (int) $user->tier,
+            'next_step' => 'nin',
+            'account' => [
+                'bank_name' => config('kyc.vfd_bank_name'),
+                'account_number' => $user->vfd_account_number,
+                'account_name' => $user->vfd_account_name,
+            ],
+        ]);
+    }
+
+    private function testNin(Request $request, User $user)
+    {
+        $user->forceFill([
+            'nin_verified_at' => now(),
+            'tier' => max((int) $user->tier, 2),
+        ])->save();
+
+        ActivityLogger::log(
+            userId: $user->id,
+            action: 'kyc_tier2_completed',
+            description: 'TEST MODE: Tier 2 completed without VFD',
+            request: $request,
+        );
+
+        return response()->json([
+            'message' => 'Your NIN is verified. You are now on Tier 2.',
+            'tier' => (int) $user->tier,
+            'next_step' => $user->address_verified_at ? 'complete' : 'address',
+            'daily_limit' => (int) $this->limits->dailyLimit((int) $user->tier),
+        ]);
+    }
+
+    private function testAddress(Request $request, User $user)
+    {
+        $user->forceFill([
+            'address_verified_at' => now(),
+            'tier' => max((int) $user->tier, 3),
+        ])->save();
+
+        ActivityLogger::log(
+            userId: $user->id,
+            action: 'kyc_tier3_completed',
+            description: 'TEST MODE: Tier 3 approved without a review',
+            request: $request,
+        );
+
+        return response()->json([
+            'message' => 'Your address is verified. You are now on Tier 3.',
+            'tier' => (int) $user->tier,
+            'next_step' => 'complete',
+            'address_review' => null,
+        ]);
     }
 
     private function bvnKey(int $userId): string
