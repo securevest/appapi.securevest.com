@@ -4,6 +4,8 @@ namespace App\Http\Controllers\Admin;
 
 use App\Http\Controllers\Controller;
 use App\Models\Tester;
+use App\Models\User;
+use App\Services\TestMoney;
 use App\Services\TesterService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -52,6 +54,26 @@ class AdminTestersController extends Controller
         $tester = $this->testers->add($data['email'], $request->user()->id, $data['note'] ?? null);
 
         return response()->json(['id' => $tester->id, 'email' => $tester->email], 201);
+    }
+
+    public function addMoney(Request $request, User $user, TestMoney $money): JsonResponse
+    {
+        $data = $request->validate([
+            'amount' => ['required', 'numeric', 'min:1', 'max:1000000'],
+            'currency' => ['nullable', 'in:NGN,USD'],
+        ]);
+
+        if (! $user->inTestMode()) {
+            return response()->json(['message' => 'Test money can only be added to a test account while VFD is off.'], 422);
+        }
+
+        $currency = $data['currency'] ?? 'NGN';
+        $balance = $money->credit($user, (float) $data['amount'], $currency, $request);
+
+        return response()->json([
+            'message' => "Added {$currency} " . number_format((float) $data['amount'], 2) . ' of test money.',
+            'new_balance' => $balance,
+        ]);
     }
 
     public function destroy(Tester $tester): JsonResponse

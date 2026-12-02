@@ -397,6 +397,7 @@ Route::prefix('admin')->group(function () {
             // Testers: emails allowed to try the app while VFD is off.
             Route::get('testers', [AdminTestersController::class, 'index']);
             Route::post('testers', [AdminTestersController::class, 'store']);
+            Route::post('testers/users/{user}/add-money', [AdminTestersController::class, 'addMoney'])->whereNumber('user');
             Route::delete('testers/{tester}', [AdminTestersController::class, 'destroy'])->whereNumber('tester');
 
             Route::get('admins', [AdminManagementController::class, 'index']);

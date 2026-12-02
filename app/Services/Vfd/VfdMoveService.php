@@ -67,6 +67,11 @@ class VfdMoveService
 
             $from = $this->ownAccount($sender);
 
+            // Test money must never reach a real customer.
+            if ($sender->inTestMode() && !$recipient->is_tester) {
+                throw new \DomainException('Test accounts can only send to other test accounts.');
+            }
+
             if (empty($recipient->vfd_account_number)) {
                 throw new \DomainException('Recipient has no VFD account.');
             }
@@ -136,6 +141,12 @@ class VfdMoveService
     // ─────────────────────────────────────────────────────────────────────
     private function run(User $owner, string $direction, string|float $amount, string $reference, string $purpose, string $narration, callable $resolvePlan): VfdTransfer
     {
+        // Test accounts (testers, while VFD is off) never reach VFD: the move
+        // is recorded as successful and nothing is sent.
+        if ($owner->inTestMode()) {
+            return $this->simulate($owner, $direction, $amount, $reference, $purpose, $narration, $resolvePlan);
+        }
+
         if (!config('vfd.enabled')) {
             throw new VfdNotSentException('VFD integration is switched off (VFD_ENABLED=false).');
         }
@@ -187,6 +198,82 @@ class VfdMoveService
         ]);
 
         return $transfer;
+    }
+
+    /**
+     * Test mode: the same checks and the same record in vfd_transfers, but
+     * nothing is sent to VFD and the move is marked successful.
+     */
+    private function simulate(User $owner, string $direction, string|float $amount, string $reference, string $purpose, string $narration, callable $resolvePlan): VfdTransfer
+    {
+        $amount = $this->money($amount);
+
+        if (!preg_match('/^[A-Za-z0-9\-_]{6,60}$/', $reference)) {
+            throw new \InvalidArgumentException('Invalid transfer reference.');
+        }
+
+        if (!preg_match('/^[a-z0-9_]{2,50}$/', $purpose)) {
+            throw new \InvalidArgumentException('Invalid transfer purpose.');
+        }
+
+        if (bccomp($amount, '0.00', 2) <= 0) {
+            throw new \InvalidArgumentException('Amount must be greater than zero.');
+        }
+
+        if (bccomp($amount, $this->money(config('vfd.max_move', 1000000)), 2) === 1) {
+            throw new \InvalidArgumentException('Amount exceeds the per-transfer limit.');
+        }
+
+        $existing = VfdTransfer::where('reference', $reference)->first();
+
+        if ($existing) {
+            return $this->replay($existing, $owner, $direction, $amount);
+        }
+
+        $base = [
+            'user_id' => $owner->id,
+            'reference' => $reference,
+            'direction' => $direction,
+            'purpose' => $purpose,
+            'amount' => $amount,
+            'narration' => mb_substr($narration, 0, 255),
+        ];
+
+        try {
+            $plan = $resolvePlan();
+        } catch (\DomainException $e) {
+            return $this->rejected($base + ['transfer_kind' => VfdTransfer::INTRA, 'from_account' => '', 'to_account' => ''], $e->getMessage());
+        }
+
+        $base += [
+            'transfer_kind' => $plan['kind'],
+            'from_account' => $plan['from'],
+            'to_account' => $plan['to'],
+            'to_bank_code' => $plan['to_bank'] ?? null,
+            'to_name' => $plan['to_name'] ?? null,
+        ];
+
+        try {
+            $transfer = VfdTransfer::create($base + [
+                'status' => VfdTransfer::SUCCESSFUL,
+                'completed_at' => now(),
+                'vfd_code' => '00',
+                'vfd_reference' => 'TEST-' . strtoupper(\Illuminate\Support\Str::random(12)),
+                'response' => ['test' => true],
+            ]);
+        } catch (UniqueConstraintViolationException $e) {
+            return $this->replay(VfdTransfer::where('reference', $reference)->firstOrFail(), $owner, $direction, $amount);
+        }
+
+        try {
+            VfdTransferSettled::dispatch($transfer->fresh());
+        } catch (\Throwable $e) {
+            report($e);
+        }
+
+        Log::info('VfdMove: TEST MODE move recorded, nothing sent', ['reference' => $reference, 'user_id' => $owner->id, 'direction' => $direction, 'amount' => $amount]);
+
+        return $transfer->refresh();
     }
 
     /**
@@ -383,6 +470,11 @@ class VfdMoveService
     private function pool(string $customerAccount): string
     {
         $pool = (string) config('vfd.corporate_account');
+
+        // Only test accounts get here while VFD is off (run() refuses everyone else).
+        if ($pool === '' && !config('vfd.enabled')) {
+            return '0000000000';
+        }
 
         if ($pool === '' || $pool === $customerAccount) {
             Log::critical('VfdMove: corporate account not configured correctly');

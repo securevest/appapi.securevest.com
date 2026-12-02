@@ -87,6 +87,7 @@ class AdminUserController extends Controller
                 ->limit(20)
                 ->get(),
             'status_history' => $history,
+            'test_mode' => $user->inTestMode(),
         ];
 
         if ($seesRisk) {
