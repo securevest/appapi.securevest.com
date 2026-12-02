@@ -26,6 +26,7 @@ use Illuminate\Validation\ValidationException;
 /**
  *   GET admin/settings                  every editable setting, its range, recent changes
  *   PUT admin/settings/{group}/{key}    {value, reason}
+ *   POST admin/settings/fx/confirm-rates {reason}   today's dollar rates are unchanged: restart the clock
  * Finance and super admin only. Every change is kept in setting_changes.
  * Groups: savings, transfers, fx, cards, referrals, limits (tier limits), bills.
  */
@@ -147,6 +148,67 @@ class AdminSettingsController extends Controller
         return response()->json([
             'message' => "{$rule['label']} changed from {$from} to " . SettingRules::format($new, $rule['unit']) . '.',
             'setting' => ['key' => $key] + $rule + ['value' => $new],
+        ]);
+    }
+
+    /**
+     * Finance confirms that today's buy and sell rates are still right, without
+     * changing them. Restarts the clock that pauses conversions when rates are
+     * older than the limit (at most 24 hours). Kept in the change history like
+     * any other change.
+     */
+    public function confirmRates(Request $request)
+    {
+        $data = $request->validate([
+            'reason' => ['required', 'string', 'min:5', 'max:500'],
+        ]);
+
+        $admin = $request->user();
+        $reason = trim($data['reason']);
+
+        [$buy, $sell] = DB::transaction(function () use ($admin, $reason, $request) {
+            $rows = FxSetting::whereIn('key', ['usd_buy_rate', 'usd_sell_rate'])->lockForUpdate()->get()->keyBy('key');
+            $buyRow = $rows->get('usd_buy_rate');
+            $sellRow = $rows->get('usd_sell_rate');
+
+            $buy = round((float) $buyRow?->value, 2);
+            $sell = round((float) $sellRow?->value, 2);
+
+            if (!$buyRow || !$sellRow || $buy <= 0 || $sell <= 0) {
+                throw ValidationException::withMessages(['reason' => ['Set the buy and sell rates first.']]);
+            }
+
+            if ($sell > $buy) {
+                throw ValidationException::withMessages(['reason' => ['The sell rate is higher than the buy rate. Fix the rates instead of confirming them.']]);
+            }
+
+            $now = now();
+
+            foreach (['usd_buy_rate' => $buyRow, 'usd_sell_rate' => $sellRow] as $key => $row) {
+                $row->forceFill(['updated_by_admin_id' => $admin->id, 'updated_at' => $now])->save();
+
+                SettingChange::create([
+                    'group' => 'fx',
+                    'key' => $key,
+                    'old_value' => round((float) $row->value, 2),
+                    'new_value' => round((float) $row->value, 2),
+                    'reason' => 'Confirmed unchanged: ' . $reason,
+                    'admin_id' => $admin->id,
+                    'admin_name' => $admin->name,
+                    'admin_email' => $admin->email,
+                    'ip_address' => $request->ip(),
+                ]);
+            }
+
+            return [$buy, $sell];
+        });
+
+        $fx = app(FxSettings::class);
+        $fx->forget();
+
+        return response()->json([
+            'message' => "Today's rates confirmed: buy ₦" . number_format($buy, 2) . ', sell ₦' . number_format($sell, 2)
+                . '. Conversions are open for the next ' . $fx->maxRateAgeHours() . ' hours.',
         ]);
     }
 

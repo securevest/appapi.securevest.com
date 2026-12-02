@@ -12,6 +12,9 @@ class FxSettings
 {
     private const CACHE_KEY = 'fx_settings:v1';
 
+    /** Rates are never trusted for longer than this, whatever the setting says. */
+    public const MAX_RATE_AGE_HOURS = 24;
+
     public const DEFAULTS = [
         'usd_buy_rate' => 0.0,
         'usd_sell_rate' => 0.0,
@@ -29,6 +32,12 @@ class FxSettings
     public function get(string $key): float
     {
         return $this->all()[$key] ?? (self::DEFAULTS[$key] ?? 0.0);
+    }
+
+    /** The setting, never more than MAX_RATE_AGE_HOURS. */
+    public function maxRateAgeHours(): int
+    {
+        return min(self::MAX_RATE_AGE_HOURS, max(1, (int) $this->get('max_rate_age_hours')));
     }
 
     /** Unix time of the OLDER of the two rate updates (0 if unknown). */

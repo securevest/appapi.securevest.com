@@ -339,6 +339,7 @@ Route::prefix('admin')->group(function () {
             Route::get('system/cards', [AdminSystemController::class, 'cards']);
             Route::put('settings/{group}/{key}', [AdminSettingsController::class, 'update'])
                 ->whereIn('group', SettingRules::GROUPS);
+            Route::post('settings/fx/confirm-rates', [AdminSettingsController::class, 'confirmRates']);
 
             Route::get('bill-payments', [AdminBillPaymentsController::class, 'index']);
             Route::get('bill-payments/summary', [AdminBillPaymentsController::class, 'summary']);

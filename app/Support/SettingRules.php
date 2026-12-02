@@ -39,7 +39,7 @@ final class SettingRules
                 'usd_sell_rate' => self::rule('Dollar sell rate', 'Naira a customer receives for $1 when converting dollars to Naira. Cannot be higher than the buy rate.', 'naira_per_usd', 100, 10000),
                 'max_usd_balance' => self::rule('Maximum dollar balance', 'The most a customer can hold in their dollar wallet.', 'usd', 0, 100000),
                 'min_conversion_usd' => self::rule('Minimum conversion', 'The smallest conversion, in dollars.', 'usd', 1, 1000),
-                'max_rate_age_hours' => self::rule('Pause conversions when rates are older than', "If either rate hasn't been changed for this long, conversions stop until finance sets the day's rates.", 'hours', 1, 168, true),
+                'max_rate_age_hours' => self::rule('Pause conversions when rates are older than', "If either rate hasn't been set or confirmed for this long, conversions stop until finance sets or confirms the day's rates. At most 24 hours.", 'hours', 1, 24, true),
             ],
             'cards' => [
                 'card_creation_fee_usd' => self::rule('Card creation fee', 'Charged once when a customer creates a USD virtual card.', 'usd', 0, 50),

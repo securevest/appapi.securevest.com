@@ -66,7 +66,7 @@ class CurrencyConversionService
         $buy = (float) $s['usd_buy_rate'];
         $sell = (float) $s['usd_sell_rate'];
         $updatedAt = $this->fx->ratesUpdatedAt();
-        $maxAgeHours = max(1, (int) $s['max_rate_age_hours']);
+        $maxAgeHours = $this->fx->maxRateAgeHours(); // capped at 24 hours
 
         $reason = match (true) {
             !config('fx.enabled') => 'Dollar conversion is not available yet.',
