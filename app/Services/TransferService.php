@@ -34,6 +34,10 @@ use Illuminate\Validation\ValidationException;
  * The sender's debit is recorded as 'successful' when reserved and reversed
  * with a credit if the bank refuses, so the ledger always matches the wallet.
  * With VFD_ENABLED=false, steps 2 and 4 are skipped and step 5 runs at once.
+ *
+ * Profit (saved when the transfer succeeds): the SecureVest fee on bank
+ * transfers. The VFD charge and stamp duty are passed on, so they are not
+ * profit. Transfers between customers are free, so their profit is 0.
  */
 class TransferService
 {
@@ -260,6 +264,7 @@ class TransferService
             $update = [
                 'status' => TransferOrder::SUCCESSFUL,
                 'completed_at' => now(),
+                'profit' => self::profitFor($o),
                 'fee_status' => ($o->kind === 'bank' && config('vfd.enabled') && (float) $o->fee_total > 0)
                     ? TransferOrder::FEE_PENDING
                     : TransferOrder::FEE_NOT_NEEDED,
@@ -371,6 +376,12 @@ class TransferService
                 metadata: ['transfer_order_id' => $o->id, 'reason' => $reason],
             );
         });
+    }
+
+    /** What SecureVest earns on a successful transfer. */
+    public static function profitFor(TransferOrder $order): string
+    {
+        return $order->kind === 'bank' ? number_format((float) $order->securevest_fee, 2, '.', '') : '0.00';
     }
 
     // ═════════════════════════════════════════════════════════════════════

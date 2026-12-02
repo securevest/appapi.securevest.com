@@ -30,6 +30,7 @@ use Illuminate\Database\Eloquent\Relations\BelongsTo;
  * @property string $securevest_fee
  * @property string $fee_total
  * @property string $total
+ * @property string|null $profit  SecureVest's earnings, set when successful
  * @property string $status
  * @property string $fee_status
  * @property int $fee_attempts
@@ -76,6 +77,7 @@ class TransferOrder extends Model
             'securevest_fee' => 'decimal:2',
             'fee_total' => 'decimal:2',
             'total' => 'decimal:2',
+            'profit' => 'decimal:2',
             'fee_attempts' => 'integer',
             'fee_alerted_at' => 'datetime',
             'completed_at' => 'datetime',
