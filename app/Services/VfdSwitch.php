@@ -76,6 +76,7 @@ class VfdSwitch
             'enabled' => (bool) ($row?->enabled ?? config('vfd.enabled')),
             'keys_configured' => $this->vfd->configured(),
             'kyc_configured' => $this->vfd->kycConfigured(),
+            'test_accounts' => app(TesterService::class)->openCount(),
             'reason' => $row?->reason,
             'updated_at' => $row?->updated_at,
             'updated_by' => $row?->updatedBy ? ['name' => $row->updatedBy->name, 'email' => $row->updatedBy->email] : null,
@@ -84,6 +85,14 @@ class VfdSwitch
 
     public function set(bool $enabled, Admin $admin, string $reason, Request $request): void
     {
+        // Test accounts hold pretend money. Going live with them open would
+        // break reconciliation and the reports, so they must be ended first.
+        if ($enabled && ($open = app(TesterService::class)->openCount()) > 0) {
+            throw ValidationException::withMessages(['enabled' => [
+                "VFD cannot be turned on while {$open} test account" . ($open === 1 ? ' is' : 's are') . ' still open. End testing first.',
+            ]]);
+        }
+
         if ($enabled && !$this->vfd->configured()) {
             throw ValidationException::withMessages(['enabled' => [
                 'VFD cannot be turned on: the VFD keys (VFD_BASE_URL and VFD_ACCESS_TOKEN) are not set on the server.',
