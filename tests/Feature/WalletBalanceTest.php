@@ -127,6 +127,21 @@ class WalletBalanceTest extends TestCase
         Http::assertNothingSent();
     }
 
+    public function test_a_payment_makes_the_next_read_ask_vfd_again(): void
+    {
+        [$user, $token] = $this->customer('1000.00');
+        $this->vfdBalance('1000.00');
+
+        $this->withToken($token)->getJson('/api/wallet/balance')->assertOk()->assertJson(['ngn_balance' => 1000]);
+
+        // A payment settles: our wallet changes, so the cached VFD figure is not reused.
+        $user->forceFill(['ngn_balance' => '400.00'])->save();
+
+        $this->withToken($token)->getJson('/api/wallet/balance')->assertOk();
+
+        Http::assertSentCount(2);
+    }
+
     public function test_needs_sign_in(): void
     {
         $this->getJson('/api/wallet/balance')->assertUnauthorized();

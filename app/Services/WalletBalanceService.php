@@ -18,7 +18,9 @@ use Illuminate\Support\Facades\Log;
  *                      - the customer has no VFD account yet
  *
  * A VFD answer is kept for CACHE_SECONDS, so opening the app many times does
- * not call VFD each time. A difference with nothing in flight is logged once
+ * not call VFD each time. It is tied to the wallet figure it was read with:
+ * any payment or deposit changes the wallet, so the next read asks VFD again
+ * instead of showing a balance from before the payment. A difference with nothing in flight is logged once
  * an hour per customer; ReconciliationService raises the alerts and freezes.
  */
 class WalletBalanceService
@@ -44,6 +46,9 @@ class WalletBalanceService
 
     public function forUser(User $user): array
     {
+        // Always the stored figures as they are now, not a copy loaded earlier.
+        $user = $user->fresh() ?? $user;
+
         $wallet = $this->money($user->ngn_balance);
         $base = [
             'wallet_balance' => (float) $wallet,
@@ -61,7 +66,8 @@ class WalletBalanceService
             return ['pending' => true] + $base + ['ngn_balance' => (float) $wallet, 'source' => 'wallet', 'vfd_balance' => null];
         }
 
-        $live = Cache::get(self::cacheKey($user->id));
+        $cached = Cache::get(self::cacheKey($user->id));
+        $live = is_array($cached) && ($cached['wallet'] ?? null) === $wallet ? $cached['vfd'] : null;
 
         if ($live === null) {
             $enquiry = $this->vfd->accountEnquiry($account, self::VFD_TIMEOUT_SECONDS);
@@ -71,7 +77,7 @@ class WalletBalanceService
             }
 
             $live = $this->money($enquiry['account_balance']);
-            Cache::put(self::cacheKey($user->id), $live, self::CACHE_SECONDS);
+            Cache::put(self::cacheKey($user->id), ['wallet' => $wallet, 'vfd' => $live], self::CACHE_SECONDS);
         }
 
         if (bccomp($live, $wallet, 2) !== 0) {
