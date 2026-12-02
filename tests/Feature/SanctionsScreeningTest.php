@@ -56,9 +56,9 @@ class SanctionsScreeningTest extends TestCase
         return array_keys(config('screening.lists'));
     }
 
-    public function test_a_pending_customer_cannot_move_money(): void
+    public function test_a_pending_tier_3_customer_cannot_move_money(): void
     {
-        $user = $this->customer();
+        $user = $this->customer(['tier' => 3]);
         $this->assertSame('pending', $user->screening_status);
 
         Sanctum::actingAs($user);
@@ -67,6 +67,32 @@ class SanctionsScreeningTest extends TestCase
             ->postJson('/api/savings', [])
             ->assertStatus(403)
             ->assertJsonPath('code', 'screening_pending');
+    }
+
+    public function test_a_pending_tier_1_customer_is_not_held_for_screening(): void
+    {
+        $user = $this->customer(['tier' => 1]);
+        $this->assertSame('pending', $user->screening_status);
+
+        Sanctum::actingAs($user);
+
+        $response = $this->withHeaders($this->headers + ['Idempotency-Key' => (string) str()->uuid()])
+            ->postJson('/api/savings', []);
+
+        $this->assertNotSame('screening_pending', $response->json('code'));
+    }
+
+    public function test_only_tier_3_customers_appear_in_the_screening_queue(): void
+    {
+        $this->customer(['tier' => 1, 'username' => 'tierone', 'email' => 'tierone@example.com']);
+        $this->customer(['tier' => 3, 'username' => 'tierthree', 'email' => 'tierthree@example.com']);
+        Sanctum::actingAs($this->admin());
+
+        $response = $this->getJson('/api/admin/screening/queue')->assertOk();
+
+        $names = collect($response->json('data'))->pluck('username')->all();
+        $this->assertContains('tierthree', $names);
+        $this->assertNotContains('tierone', $names);
     }
 
     public function test_compliance_clears_a_customer_and_a_permanent_record_is_kept(): void

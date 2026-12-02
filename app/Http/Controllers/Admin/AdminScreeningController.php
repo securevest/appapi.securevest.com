@@ -243,10 +243,10 @@ class AdminScreeningController extends Controller
         }, $filename, ['Content-Type' => 'text/csv']);
     }
 
-    /** Only customers who have passed Tier 1 can be screened. */
+    /** Only customers at Tier 3 or above are screened. Tier 1 and 2 are automatic. */
     private function screenable(): Builder
     {
-        return User::query()->whereNotNull('bvn_verified_at');
+        return User::query()->whereNotNull('bvn_verified_at')->where('tier', '>=', 3);
     }
 
     /** Stops spreadsheet formula injection in exported values. */
