@@ -15,7 +15,7 @@ use Illuminate\Validation\ValidationException;
 /**
  * USD virtual cards.
  *
- *   GET  cards                       cards, fees and what the customer still has to do
+ *   GET  cards                       cards (balances live from the provider), fees and what the customer still has to do
  *   POST cards/profile               ID document + selfie + billing address (multipart)
  *   POST cards                       {card_type, amount, pay_with, pin}  create with first funding
  *   POST cards/{card}/fund           {amount, pay_with, pin}
@@ -45,10 +45,7 @@ class VirtualCardController extends Controller
             'profile_status' => $this->cards->kycStatus($user),
             'pricing' => $this->cards->pricing(),
             'usd_balance' => (float) $user->usd_balance,
-            'cards' => $user->virtualCards()
-                ->where('status', '!=', VirtualCard::TERMINATED)
-                ->orderByDesc('id')
-                ->get(),
+            'cards' => $this->cards->cardsWithBalances($user),
         ]);
     }
 

@@ -121,6 +121,22 @@ class SwychrClient
         ];
     }
 
+    /**
+     * Only the card's balance, with a short wait. For showing cards; money
+     * decisions use getCardDetails. Null when Swychr doesn't answer in time.
+     */
+    public function getCardBalance(string $cardId, int $timeoutSeconds = 4): ?float
+    {
+        $response = $this->call('get_virtual_card_details', [], 'card_id=' . urlencode($cardId), $timeoutSeconds);
+        $card = is_array($response['card_list'] ?? null) ? $response['card_list'] : null;
+
+        if (empty($card['card_id']) || !isset($card['balance']) || !is_numeric($card['balance'])) {
+            return null;
+        }
+
+        return round((float) $card['balance'], 2);
+    }
+
     public function getCardTransactions(string $cardId): array
     {
         $response = $this->call('get_card_transactions', [], 'card_id=' . urlencode($cardId));
@@ -186,16 +202,19 @@ class SwychrClient
         ];
     }
 
-    /** @return array JSON body plus '_http' (0 = no response) and '_error' on exceptions. */
-    private function call(string $endpoint, array $body = [], ?string $query = null): array
+    /**
+     * @param int|null $timeoutSeconds shorter wait for read-only calls a screen is waiting on
+     * @return array JSON body plus '_http' (0 = no response) and '_error' on exceptions.
+     */
+    private function call(string $endpoint, array $body = [], ?string $query = null, ?int $timeoutSeconds = null): array
     {
         $url = "{$this->baseUrl}/{$endpoint}" . ($query ? "?{$query}" : '');
 
         try {
             $response = Http::withToken($this->token())
                 ->acceptJson()
-                ->connectTimeout(10)
-                ->timeout(45)
+                ->connectTimeout(min(10, $timeoutSeconds ?? 10))
+                ->timeout($timeoutSeconds ?? 45)
                 ->post($url, $query ? [] : $body);
         } catch (ConnectionException $e) {
             Log::error("Swychr /{$endpoint}: no response", ['error' => $e->getMessage()]);

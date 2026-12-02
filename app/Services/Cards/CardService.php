@@ -20,6 +20,12 @@ use Illuminate\Validation\ValidationException;
  */
 class CardService
 {
+    /** A balance seen this recently counts as live, so reopening the list doesn't ask Swychr again. */
+    private const LIVE_FOR_SECONDS = 20;
+
+    /** Stop asking Swychr after this long while building the list. */
+    private const LIST_BUDGET_SECONDS = 8;
+
     public function __construct(
         private SwychrClient $swychr,
         private CardSettingsService $settings,
@@ -54,6 +60,42 @@ class CardService
             'withdrawal_fee_percent' => $this->settings->get('card_withdrawal_fee_percent', 3.0),
             'max_active_cards' => (int) config('cards.max_active_cards', 2),
         ];
+    }
+
+    /**
+     * The customer's cards with their balances live from Swychr.
+     *
+     * Each card gets 'balance_live':
+     *   true   balance came from Swychr just now (or in the last 20 seconds)
+     *   false  Swychr didn't answer in time: 'balance' is the last one seen,
+     *          from 'balance_updated_at'
+     * Swychr is asked for at most about 8 seconds in total, so a slow Swychr
+     * can't hold up the list.
+     */
+    public function cardsWithBalances(User $user): array
+    {
+        $cards = $user->virtualCards()
+            ->where('status', '!=', VirtualCard::TERMINATED)
+            ->orderByDesc('id')
+            ->get();
+
+        $started = microtime(true);
+
+        return $cards->map(function (VirtualCard $card) use ($started) {
+            $live = $card->balance_updated_at !== null
+                && $card->balance_updated_at->gt(now()->subSeconds(self::LIVE_FOR_SECONDS));
+
+            if (!$live && config('cards.enabled') && microtime(true) - $started < self::LIST_BUDGET_SECONDS) {
+                $balance = $this->swychr->getCardBalance($card->card_id);
+
+                if ($balance !== null) {
+                    $this->rememberBalance($card, $balance);
+                    $live = true;
+                }
+            }
+
+            return $card->toArray() + ['balance_live' => $live];
+        })->values()->all();
     }
 
     /**
