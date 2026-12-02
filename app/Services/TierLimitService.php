@@ -102,17 +102,53 @@ class TierLimitService
     {
         if ((int) $user->tier < 1) {
             throw ValidationException::withMessages([
-                $field => ['Please verify your identity before moving money.'],
+                $field => ['Please verify your identity to send, save and pay. It only takes your BVN and a selfie.'],
             ]);
         }
 
         $remaining = $this->remainingDailyLimit($user);
 
         if ($amount > $remaining + 0.005) {
+            $left = $remaining > 0
+                ? 'You have ₦' . $this->naira($remaining) . ' left today.'
+                : "You've used today's limit of ₦" . $this->naira($this->dailyLimitFor($user)) . '.';
+
             throw ValidationException::withMessages([
-                $field => ['This exceeds your daily transaction limit (including charges). You have ₦' . number_format($remaining, 2) . ' remaining today. Verify your identity further to increase your limit.'],
+                $field => ['This exceeds your daily transaction limit (including charges). ' . $left . ' ' . $this->dailyUpgradeHint((int) $user->tier)],
             ]);
         }
+    }
+
+    /** What the customer can do about the daily limit at their tier. */
+    public function dailyUpgradeHint(int $tier): string
+    {
+        return match ($tier) {
+            1 => 'Upgrade to Tier 2 by adding your NIN, and send up to ₦' . $this->naira($this->limits->dailyLimit(2)) . ' a day.',
+            2 => 'Upgrade to Tier 3 by verifying your address, and send up to ₦' . $this->naira($this->limits->dailyLimit(3)) . ' a day.',
+            default => 'Need a higher limit? Contact our support team and we will review it for you.',
+        };
+    }
+
+    /** Explains the customer's own maximum balance and how to raise it. */
+    public function holdLimitMessage(User $user): string
+    {
+        $tier = (int) $user->tier;
+        $max = $this->maxBalanceFor($user);
+        $intro = "Tier {$tier} accounts can hold up to ₦" . $this->naira((float) $max) . ' across your wallet and savings.';
+
+        $next = $tier < 3 ? $this->limits->maxBalance($tier + 1) : null;
+        $upgrade = $next === null ? 'remove the limit' : 'hold up to ₦' . $this->naira($next);
+
+        return $intro . ' ' . match ($tier) {
+            1 => "Upgrade to Tier 2 by adding your NIN to {$upgrade}.",
+            2 => "Upgrade to Tier 3 by verifying your address to {$upgrade}.",
+            default => 'Need a higher limit? Contact our support team and we will review it for you.',
+        };
+    }
+
+    private function naira(float $amount): string
+    {
+        return number_format($amount, fmod($amount, 1.0) == 0.0 ? 0 : 2);
     }
 
     /**

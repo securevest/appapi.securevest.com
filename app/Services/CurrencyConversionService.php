@@ -196,7 +196,7 @@ class CurrencyConversionService
 
                     if ($maxNgn !== null) {
                         $this->limits->assertCanHold($locked, (float) $ngn,
-                            'This would take what you hold in Naira (wallet and savings) above ₦' . number_format((float) $maxNgn, 2) . ', the limit for your account level. Upgrade your account or convert less.');
+                            'This would take you over your limit. ' . $this->limits->holdLimitMessage($locked));
                     }
 
                     $debit = $this->post($locked, 'debit', 'USD', $usd, $reference . '-D', $narration, 'securevest', $request);

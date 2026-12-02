@@ -100,6 +100,24 @@ class TierLimitsSavingsTest extends TestCase
         $this->assertStringContainsString('daily transaction limit', $this->message(fn () => $this->flexi($user->fresh(), 20000)));
     }
 
+    public function test_limit_messages_point_to_the_next_step(): void
+    {
+        $tier1 = $this->customer(1, 100000);
+        $msg = $this->message(fn () => $this->flexi($tier1, 60000));
+        $this->assertStringContainsString('You have ₦50,000 left today.', $msg);
+        $this->assertStringContainsString('Upgrade to Tier 2 by adding your NIN', $msg);
+
+        $tier2 = $this->customer(2, 300000);
+        $this->assertStringContainsString('Upgrade to Tier 3 by verifying your address', $this->message(fn () => $this->flexi($tier2, 250000)));
+
+        $tier3 = $this->customer(3, 2000000);
+        $this->assertStringContainsString('Contact our support team', $this->message(fn () => $this->flexi($tier3, 1500000)));
+
+        $limits = app(TierLimitService::class);
+        $this->assertStringContainsString('hold up to ₦500,000', $limits->holdLimitMessage($tier1));
+        $this->assertStringContainsString('remove the limit', $limits->holdLimitMessage($tier2));
+    }
+
     public function test_tier_0_cannot_save(): void
     {
         $user = $this->customer(0, 10000);
