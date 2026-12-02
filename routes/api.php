@@ -6,7 +6,6 @@ use App\Http\Controllers\Admin\AdminAuditLogController;
 use App\Http\Controllers\Admin\AdminAuthController;
 use App\Http\Controllers\Admin\AdminBillPaymentsController;
 use App\Http\Controllers\Admin\AdminBillProvidersController;
-use App\Http\Controllers\Admin\AdminCardRequestsController;
 use App\Http\Controllers\Admin\AdminCardsController;
 use App\Http\Controllers\Admin\AdminKycReviewsController;
 use App\Http\Controllers\Admin\AdminManagementController;
@@ -229,7 +228,7 @@ Route::middleware('app.origin')->group(function () {
 //                reconciliation, resolving card operations held for review
 //   compliance   (MLCO) sanctions screening, unlock/deactivate, risk overrides,
 //                AML alerts, security events, audit log and exports
-//   support      customer look-up, suspend, card requests
+//   support      customer look-up, suspend, customer complaints
 //
 // Every admin signs in with password + authenticator app.
 // Every role can view customers, suspend for fraud and manage its own password and MFA.
@@ -378,14 +377,6 @@ Route::prefix('admin')->group(function () {
             Route::post('support-tickets/{ticket}/reply', [AdminSupportTicketsController::class, 'reply'])->whereNumber('ticket');
             Route::post('support-tickets/{ticket}/status', [AdminSupportTicketsController::class, 'status'])->whereNumber('ticket');
             Route::post('support-tickets/{ticket}/assign', [AdminSupportTicketsController::class, 'assign'])->whereNumber('ticket');
-        });
-
-        // Card operations.
-        Route::middleware('admin.role:super_admin,support')->group(function () {
-            Route::get('card-requests', [AdminCardRequestsController::class, 'index']);
-            Route::get('card-requests/{cardRequest}', [AdminCardRequestsController::class, 'show']);
-            Route::post('card-requests/{cardRequest}/fulfill', [AdminCardRequestsController::class, 'fulfill']);
-            Route::post('card-requests/{cardRequest}/reject', [AdminCardRequestsController::class, 'reject']);
         });
 
         // Super admin only: who has access.
