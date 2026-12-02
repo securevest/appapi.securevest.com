@@ -18,6 +18,7 @@ class FxSettings
     public const DEFAULTS = [
         'usd_buy_rate' => 0.0,
         'usd_sell_rate' => 0.0,
+        'usd_cost_rate' => 0.0, // what SecureVest pays for $1; for profit only, never shown to customers
         'max_usd_balance' => 0.0,
         'min_conversion_usd' => 1.0,
         'max_rate_age_hours' => 24.0,

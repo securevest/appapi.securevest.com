@@ -43,6 +43,12 @@ use Illuminate\Validation\ValidationException;
  * Amounts: Naira -> dollars gives whole cents (rounded down) and charges
  * exactly what those cents cost (rounded up). Dollars -> Naira pays the Naira
  * rounded down. SecureVest never over-pays on rounding.
+ *
+ * Profit (saved when the conversion completes), against the cost rate finance
+ * set when the conversion started:
+ *   Naira -> dollars   Naira paid  - dollars x cost rate
+ *   Dollars -> Naira   dollars x cost rate - Naira paid out
+ * No cost rate set: profit is left empty.
  */
 class CurrencyConversionService
 {
@@ -209,6 +215,7 @@ class CurrencyConversionService
                     'ngn_amount' => $ngn,
                     'usd_amount' => $usd,
                     'rate' => $rate,
+                    'cost_rate' => $this->costRate(),
                     'status' => CurrencyConversion::RESERVED,
                     'vfd_reference' => $reference . '-V',
                     'debit_transaction_id' => $debit->id,
@@ -298,6 +305,7 @@ class CurrencyConversionService
 
             $c->forceFill([
                 'status' => CurrencyConversion::COMPLETED,
+                'profit' => self::profitFor($c),
                 'credit_transaction_id' => $credit->id,
                 'completed_at' => now(),
             ])->save();
@@ -428,6 +436,27 @@ class CurrencyConversionService
         $this->hashes->chainAndSave($txn);
 
         return $txn;
+    }
+
+    /** What SecureVest earns on a conversion, from its saved cost rate. Null when none was set. */
+    public static function profitFor(CurrencyConversion $c): ?string
+    {
+        if ($c->cost_rate === null || bccomp((string) $c->cost_rate, '0', 2) <= 0) {
+            return null;
+        }
+
+        $cost = bcmul((string) $c->usd_amount, (string) $c->cost_rate, 2);
+
+        return $c->direction === CurrencyConversion::NGN_TO_USD
+            ? bcsub((string) $c->ngn_amount, $cost, 2)
+            : bcsub($cost, (string) $c->ngn_amount, 2);
+    }
+
+    private function costRate(): ?string
+    {
+        $cost = $this->fx->get('usd_cost_rate');
+
+        return $cost > 0 ? $this->money($cost) : null;
     }
 
     private function categoryId(): ?int

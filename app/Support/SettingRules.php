@@ -37,6 +37,7 @@ final class SettingRules
             'fx' => [
                 'usd_buy_rate' => self::rule('Dollar buy rate', 'Naira a customer pays for $1 when converting Naira to dollars, or paying for a card in Naira.', 'naira_per_usd', 100, 10000),
                 'usd_sell_rate' => self::rule('Dollar sell rate', 'Naira a customer receives for $1 when converting dollars to Naira. Cannot be higher than the buy rate.', 'naira_per_usd', 100, 10000),
+                'usd_cost_rate' => self::rule('Dollar cost rate', 'What SecureVest pays for $1. Used only to work out profit on conversions; customers never see it.', 'naira_per_usd', 100, 10000),
                 'max_usd_balance' => self::rule('Maximum dollar balance', 'The most a customer can hold in their dollar wallet.', 'usd', 0, 100000),
                 'min_conversion_usd' => self::rule('Minimum conversion', 'The smallest conversion, in dollars.', 'usd', 1, 1000),
                 'max_rate_age_hours' => self::rule('Pause conversions when rates are older than', "If either rate hasn't been set or confirmed for this long, conversions stop until finance sets or confirms the day's rates. At most 24 hours.", 'hours', 1, 24, true),
