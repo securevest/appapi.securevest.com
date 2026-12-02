@@ -336,6 +336,7 @@ Route::prefix('admin')->group(function () {
 
             Route::get('settings', [AdminSettingsController::class, 'index']);
             Route::get('system/vfd', [AdminSystemController::class, 'vfd']);
+            Route::get('system/cards', [AdminSystemController::class, 'cards']);
             Route::put('settings/{group}/{key}', [AdminSettingsController::class, 'update'])
                 ->whereIn('group', SettingRules::GROUPS);
 
@@ -390,6 +391,9 @@ Route::prefix('admin')->group(function () {
         Route::middleware('is.super_admin')->group(function () {
             // VFD on/off for the whole of SecureVest.
             Route::put('system/vfd', [AdminSystemController::class, 'updateVfd']);
+
+            // Dollar cards on/off.
+            Route::put('system/cards', [AdminSystemController::class, 'updateCards']);
 
             Route::get('admins', [AdminManagementController::class, 'index']);
             Route::post('admins', [AdminManagementController::class, 'store']);

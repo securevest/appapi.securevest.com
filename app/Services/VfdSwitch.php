@@ -28,13 +28,23 @@ class VfdSwitch
 
     public function __construct(private VfdClient $vfd) {}
 
-    /** Sets config('vfd.enabled') from the switch. Never throws. */
+    /**
+     * Sets config('vfd.enabled') from the switch. Never throws.
+     * Also applies the cards switch: both are read at the same moments
+     * (app start-up and before every queued job).
+     */
     public function apply(): void
     {
         $enabled = $this->enabled();
 
         if ($enabled !== null) {
             config(['vfd.enabled' => $enabled]);
+        }
+
+        try {
+            app(CardsSwitch::class)->apply();
+        } catch (\Throwable) {
+            // Cards keep CARDS_ENABLED if their switch can't be read.
         }
     }
 
