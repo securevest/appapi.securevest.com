@@ -17,7 +17,7 @@ use Illuminate\Validation\ValidationException;
  *
  *   GET  cards                       cards (balances live from the provider), fees and what the customer still has to do
  *   POST cards/profile               ID document + selfie + billing address (multipart)
- *   POST cards                       {card_type, amount, pay_with, pin}  create with first funding
+ *   POST cards                       {card_type: VISA, amount, pay_with, pin}  create with first funding
  *   POST cards/{card}/fund           {amount, pay_with, pin}
  *   POST cards/{card}/withdraw       {amount, pin}   to the dollar wallet
  *   POST cards/{card}/reveal         {pin}  full number and CVV, live from the provider
@@ -84,7 +84,7 @@ class VirtualCardController extends Controller
         $this->cards->ensureEnabled();
 
         $data = $request->validate([
-            'card_type' => ['required', Rule::in(['VISA', 'MASTERCARD'])],
+            'card_type' => ['required', Rule::in(['VISA'])], // Visa only for now
             'amount' => ['required', 'numeric', 'decimal:0,2', 'min:1', 'max:100000'],
             'pay_with' => ['required', Rule::in(['USD', 'NGN'])],
             'pin' => ['required', 'digits:4'],
