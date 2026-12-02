@@ -398,6 +398,7 @@ Route::prefix('admin')->group(function () {
             Route::get('testers', [AdminTestersController::class, 'index']);
             Route::post('testers', [AdminTestersController::class, 'store']);
             Route::post('testers/users/{user}/add-money', [AdminTestersController::class, 'addMoney'])->whereNumber('user');
+            Route::post('testers/end', [AdminTestersController::class, 'end']);
             Route::delete('testers/{tester}', [AdminTestersController::class, 'destroy'])->whereNumber('tester');
 
             Route::get('admins', [AdminManagementController::class, 'index']);

@@ -1,0 +1,1277 @@
+=== app/Services/ProfitReport.php ===
+<?php
+
+namespace App\Services;
+
+use App\Models\BillPayment;
+use App\Models\CurrencyConversion;
+use App\Models\TransferOrder;
+use App\Models\User;
+use Illuminate\Database\Eloquent\Builder;
+use Illuminate\Support\Carbon;
+
+/**
+ * What SecureVest earned, from the profit saved on each completed record:
+ *
+ *   bills        bill_payments.profit          (price - provider cost)
+ *   transfers    transfer_orders.profit        (SecureVest fee on bank transfers)
+ *   conversion   currency_conversions.profit   (against finance's cost rate)
+ *
+ * Dates are by when the record completed, in the app's time zone.
+ */
+class ProfitReport
+{
+    public const SERVICES = ['bills', 'transfers', 'conversion'];
+
+    /** Longest range a report can cover. */
+    public const MAX_DAYS = 366;
+
+    /** Totals, by service and by day. */
+    public function summary(Carbon $from, Carbon $to, array $services): array
+    {
+        $byService = array_fill_keys(self::SERVICES, 0.0);
+        $counts = array_fill_keys(self::SERVICES, 0);
+        $days = [];
+
+        for ($d = $from->copy()->startOfDay(); $d->lte($to); $d->addDay()) {
+            $days[$d->toDateString()] = array_fill_keys(self::SERVICES, 0.0);
+        }
+
+        foreach ($services as $service) {
+            $this->query($service, $from, $to)
+                ->select(['completed_at', 'profit'])
+                ->orderBy('id')
+                ->chunk(2000, function ($rows) use ($service, &$byService, &$counts, &$days) {
+                    foreach ($rows as $row) {
+                        $profit = (float) $row->profit;
+                        $day = $row->completed_at->copy()->timezone(config('app.timezone'))->toDateString();
+
+                        $byService[$service] += $profit;
+                        $counts[$service]++;
+
+                        if (isset($days[$day])) {
+                            $days[$day][$service] += $profit;
+                        }
+                    }
+                });
+        }
+
+        $daily = [];
+
+        foreach ($days as $date => $values) {
+            $values = array_map(fn ($v) => round($v, 2), $values);
+            $daily[] = ['date' => $date] + $values + ['total' => round(array_sum($values), 2)];
+        }
+
+        $byService = array_map(fn ($v) => round($v, 2), $byService);
+
+        return [
+            'total' => round(array_sum($byService), 2),
+            'count' => array_sum($counts),
+            'by_service' => $byService,
+            'counts' => $counts,
+            'daily' => $daily,
+        ];
+    }
+
+    /**
+     * The records behind the totals, newest first.
+     *
+     * @return array{items: array<int, array<string, mixed>>, total: int}
+     */
+    public function items(Carbon $from, Carbon $to, array $services, int $page, int $perPage): array
+    {
+        $needed = $page * $perPage;
+        $rows = [];
+        $total = 0;
+
+        foreach ($services as $service) {
+            $query = $this->query($service, $from, $to);
+            $total += (clone $query)->count();
+
+            foreach ($query->orderByDesc('completed_at')->orderByDesc('id')->limit($needed)->get() as $row) {
+                $rows[] = $this->row($service, $row);
+            }
+        }
+
+        usort($rows, fn ($a, $b) => strcmp($b['completed_at'], $a['completed_at']));
+        $rows = array_slice($rows, ($page - 1) * $perPage, $perPage);
+
+        return ['items' => $this->withCustomers($rows), 'total' => $total];
+    }
+
+    /** Every record, for the CSV export. */
+    public function each(Carbon $from, Carbon $to, array $services, callable $callback, int $limit = 50000): void
+    {
+        $sent = 0;
+
+        foreach ($services as $service) {
+            $this->query($service, $from, $to)
+                ->orderBy('completed_at')
+                ->orderBy('id')
+                ->chunk(1000, function ($chunk) use ($service, $callback, &$sent, $limit) {
+                    $rows = $this->withCustomers($chunk->map(fn ($r) => $this->row($service, $r))->all());
+
+                    foreach ($rows as $row) {
+                        if ($sent++ >= $limit) {
+                            return false;
+                        }
+
+                        $callback($row);
+                    }
+                });
+        }
+    }
+
+    private function query(string $service, Carbon $from, Carbon $to): Builder
+    {
+        $range = [$from->copy()->utc(), $to->copy()->utc()];
+
+        return match ($service) {
+            'bills' => BillPayment::query()
+                ->where('status', BillPayment::COMPLETED)
+                ->whereNotNull('profit')
+                ->whereBetween('completed_at', $range),
+
+            'transfers' => TransferOrder::query()
+                ->where('status', TransferOrder::SUCCESSFUL)
+                ->where('kind', 'bank')
+                ->whereNotNull('profit')
+                ->whereBetween('completed_at', $range),
+
+            'conversion' => CurrencyConversion::query()
+                ->where('status', CurrencyConversion::COMPLETED)
+                ->whereNotNull('profit')
+                ->whereBetween('completed_at', $range),
+        };
+    }
+
+    private function row(string $service, $r): array
+    {
+        $what = match ($service) {
+            'bills' => ucfirst((string) $r->type) . ($r->provider ? ' · ' . $r->provider : ''),
+            'transfers' => 'Bank transfer' . ($r->bank_name ? ' · ' . $r->bank_name : ''),
+            'conversion' => $r->direction === CurrencyConversion::NGN_TO_USD ? 'Naira to dollars' : 'Dollars to naira',
+        };
+
+        return [
+            'service' => $service,
+            'reference' => (string) $r->reference,
+            'description' => $what,
+            'user_id' => (int) $r->user_id,
+            'amount' => (float) ($service === 'conversion' ? $r->ngn_amount : $r->amount),
+            'profit' => round((float) $r->profit, 2),
+            'completed_at' => $r->completed_at->toIso8601String(),
+        ];
+    }
+
+    private function withCustomers(array $rows): array
+    {
+        $names = User::whereIn('id', array_unique(array_column($rows, 'user_id')))->pluck('username', 'id');
+
+        return array_map(fn ($r) => $r + ['customer' => $names[$r['user_id']] ?? null], $rows);
+    }
+}
+=== app/Http/Controllers/Admin/AdminOverviewController.php ===
+<?php
+
+namespace App\Http\Controllers\Admin;
+
+use App\Http\Controllers\Controller;
+use App\Models\BillPayment;
+use App\Models\KycAddressSubmission;
+use App\Models\PoolCheck;
+use App\Models\ReconciliationItem;
+use App\Models\ReconciliationRun;
+use App\Models\Transaction;
+use App\Models\User;
+use App\Models\WalletFreeze;
+use App\Services\VfdSwitch;
+use Illuminate\Http\Request;
+use Illuminate\Support\Carbon;
+
+/**
+ *   GET admin/overview   every admin role
+ *
+ * What needs attention and how SecureVest is doing today. Each section is
+ * only included for the roles that can act on it:
+ *
+ *   customers, vfd             everyone
+ *   kyc                        super admin, compliance
+ *   bills, reconciliation,
+ *   pool, money                super admin, finance
+ *   frozen wallets             super admin, finance, compliance
+ */
+class AdminOverviewController extends Controller
+{
+    public function __construct(private VfdSwitch $vfd) {}
+
+    public function index(Request $request)
+    {
+        $role = (string) $request->user()->role;
+        $can = fn (string ...$roles) => $role === 'super_admin' || in_array($role, $roles, true);
+
+        $today = Carbon::today();
+
+        $vfd = $this->vfd->status();
+
+        $data = [
+            'generated_at' => now()->toIso8601String(),
+            'vfd' => [
+                'enabled' => $vfd['enabled'],
+                'keys_configured' => $vfd['keys_configured'],
+            ],
+            'customers' => $this->customers($today),
+            'attention' => [],
+        ];
+
+        if ($can('compliance')) {
+            $oldest = KycAddressSubmission::where('status', KycAddressSubmission::PENDING)->min('created_at');
+
+            $data['attention']['kyc_reviews'] = [
+                'count' => KycAddressSubmission::where('status', KycAddressSubmission::PENDING)->count(),
+                'oldest_at' => $oldest ? Carbon::parse($oldest)->toIso8601String() : null,
+            ];
+        }
+
+        if ($can('finance')) {
+            $review = BillPayment::where('status', BillPayment::REVIEW);
+
+            $data['attention']['bills_review'] = [
+                'count' => (clone $review)->count(),
+                'amount' => (float) (clone $review)->sum('amount'),
+            ];
+
+            $data['attention']['reconciliation'] = [
+                'open_differences' => ReconciliationItem::where('outcome', ReconciliationItem::DIFFERENCE)->where('status', 'open')->count(),
+                'last_run' => $this->lastRun(),
+            ];
+
+            $data['pool'] = $this->lastPoolCheck();
+            $data['money'] = $this->money($today);
+        }
+
+        if ($can('finance', 'compliance')) {
+            $data['attention']['frozen_wallets'] = [
+                'count' => WalletFreeze::whereNull('unfrozen_at')->distinct('user_id')->count('user_id'),
+            ];
+        }
+
+        return response()->json($data);
+    }
+
+    private function customers(Carbon $today): array
+    {
+        $byTier = User::query()
+            ->selectRaw('tier, COUNT(*) as total')
+            ->groupBy('tier')
+            ->pluck('total', 'tier');
+
+        return [
+            'total' => (int) $byTier->sum(),
+            'new_today' => User::where('created_at', '>=', $today)->count(),
+            'new_7_days' => User::where('created_at', '>=', $today->copy()->subDays(6))->count(),
+            'by_tier' => collect([0, 1, 2, 3])->mapWithKeys(fn ($t) => [(string) $t => (int) ($byTier[$t] ?? 0)]),
+        ];
+    }
+
+    private function money(Carbon $today): array
+    {
+        $base = Transaction::where('currency', 'NGN')
+            ->where('status', 'successful')
+            ->where('created_at', '>=', $today);
+
+        return [
+            'money_in_today' => (float) (clone $base)->where('type', 'credit')->sum('amount'),
+            'money_out_today' => (float) (clone $base)->where('type', 'debit')->sum('total_amount'),
+            'transactions_today' => (clone $base)->count(),
+            'wallets_total' => (float) User::sum('ngn_balance'),
+        ];
+    }
+
+    private function lastRun(): ?array
+    {
+        $run = ReconciliationRun::whereIn('status', [ReconciliationRun::COMPLETED, ReconciliationRun::FAILED])
+            ->latest('id')
+            ->first();
+
+        return $run ? [
+            'id' => $run->id,
+            'status' => $run->status,
+            'customers_checked' => (int) $run->customers_checked,
+            'differences' => (int) $run->differences,
+            'finished_at' => $run->finished_at ? Carbon::parse($run->finished_at)->toIso8601String() : null,
+        ] : null;
+    }
+
+    private function lastPoolCheck(): ?array
+    {
+        $check = PoolCheck::latest('id')->first();
+
+        return $check ? [
+            'status' => $check->status,
+            'corporate_balance' => $check->corporate_balance !== null ? (float) $check->corporate_balance : null,
+            'total_owed' => (float) $check->total_owed,
+            'cover' => $check->cover !== null ? (float) $check->cover : null,
+            'checked_at' => $check->created_at?->toIso8601String(),
+        ] : null;
+    }
+}
+=== app/Services/ReconciliationService.php ===
+<?php
+
+namespace App\Services;
+
+use App\Models\Admin;
+use App\Models\BillPayment;
+use App\Models\CardOperation;
+use App\Models\CurrencyConversion;
+use App\Models\ReconciliationItem;
+use App\Models\ReconciliationRun;
+use App\Models\SavingsMovement;
+use App\Models\SavingsPlan;
+use App\Models\Transaction;
+use App\Models\TransferOrder;
+use App\Models\User;
+use App\Models\VfdInwardCredit;
+use App\Services\Vfd\VfdClient;
+use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Facades\Schema;
+use Illuminate\Validation\ValidationException;
+
+/**
+ * Compares customers' Naira wallets with their real VFD account balances.
+ *
+ *   scope 'active'  every 30 minutes: customers who logged in or moved money recently
+ *   scope 'all'     every night: every customer, including dormant accounts
+ *
+ * The wallet should mirror the VFD account exactly (savings sit in the corporate
+ * account, so they are not part of it). A difference while something is still
+ * waiting for the bank is "in progress" and usually clears itself.
+ *
+ * With nothing in flight:
+ *   wallet MORE than VFD  the customer could spend money that is not there:
+ *                         checked a second time, then the wallet is frozen
+ *   VFD MORE than wallet  recorded for finance; nobody is at risk
+ *
+ * A customer who matches again has their earlier open items closed by themselves.
+ * Admins are emailed about new differences and freezes, and get a summary
+ * of every nightly run.
+ */
+class ReconciliationService
+{
+    /** Pause between VFD calls, so a run never floods VFD. */
+    private int $pauseMicroseconds = 100_000;
+
+    /** @var array<int, array<string, string>> new differences found in this run, for the email */
+    private array $newDifferences = [];
+
+    public function __construct(
+        private VfdClient $vfd,
+        private WalletGuard $guard,
+        private AdminAlerts $alerts,
+    ) {}
+
+    public function withoutPause(): self
+    {
+        $this->pauseMicroseconds = 0;
+
+        return $this;
+    }
+
+    /** @throws ValidationException when a run is already going */
+    public function start(string $trigger, ?Admin $admin = null, string $scope = ReconciliationRun::SCOPE_ALL): ReconciliationRun
+    {
+        $busy = ReconciliationRun::whereIn('status', [ReconciliationRun::QUEUED, ReconciliationRun::RUNNING])
+            ->where('created_at', '>=', now()->subHours(2))
+            ->exists();
+
+        if ($busy) {
+            throw ValidationException::withMessages(['run' => ['A reconciliation is already running. Wait for it to finish.']]);
+        }
+
+        return ReconciliationRun::create([
+            'status' => ReconciliationRun::QUEUED,
+            'trigger' => $trigger,
+            'scope' => $scope,
+            'started_by_admin_id' => $admin?->id,
+        ]);
+    }
+
+    public function run(ReconciliationRun $run): ReconciliationRun
+    {
+        if (!config('vfd.enabled')) {
+            $run->update(['status' => ReconciliationRun::SKIPPED, 'error' => 'VFD is switched off (VFD_ENABLED=false).', 'finished_at' => now()]);
+
+            return $run->fresh();
+        }
+
+        $run->update(['status' => ReconciliationRun::RUNNING, 'started_at' => now()]);
+        $this->newDifferences = [];
+
+        $counts = ['customers_checked' => 0, 'matched' => 0, 'differences' => 0, 'in_progress' => 0, 'unreachable' => 0, 'wallets_frozen' => 0];
+        $totals = ['wallet' => '0.00', 'vfd' => '0.00'];
+
+        try {
+            $this->customers($run->scope ?? ReconciliationRun::SCOPE_ALL)
+                ->chunkById(200, function ($users) use ($run, &$counts, &$totals) {
+                    foreach ($users as $user) {
+                        $this->checkCustomer($run, $user, $counts, $totals);
+
+                        if ($this->pauseMicroseconds > 0) {
+                            usleep($this->pauseMicroseconds);
+                        }
+                    }
+                });
+
+            $extra = [];
+
+            if (($run->scope ?? ReconciliationRun::SCOPE_ALL) === ReconciliationRun::SCOPE_ALL) {
+                $account = (string) config('vfd.corporate_account');
+                $corporate = null;
+
+                if ($account !== '') {
+                    $enquiry = $this->vfd->accountEnquiry($account);
+                    $corporate = ($enquiry['success'] ?? false) ? $this->money($enquiry['account_balance']) : null;
+                }
+
+                $extra = [
+                    'corporate_balance' => $corporate,
+                    'savings_liability' => round((float) SavingsPlan::whereIn('status', ['active', 'matured'])
+                        ->where('currency', 'NGN')
+                        ->selectRaw('COALESCE(SUM(saved_amount + interest_earned), 0) as total')
+                        ->value('total'), 2),
+                ];
+            }
+
+            $run->update($counts + $extra + [
+                'status' => ReconciliationRun::COMPLETED,
+                'total_wallet_ngn' => $totals['wallet'],
+                'total_vfd_ngn' => $totals['vfd'],
+                'finished_at' => now(),
+            ]);
+        } catch (\Throwable $e) {
+            report($e);
+
+            $run->update($counts + [
+                'status' => ReconciliationRun::FAILED,
+                'error' => mb_substr($e->getMessage(), 0, 1000),
+                'finished_at' => now(),
+            ]);
+
+            $this->alerts->send(
+                "Reconciliation #{$run->id} failed",
+                'The wallet-versus-VFD check stopped with an error before it finished.',
+                ['Error' => mb_substr($e->getMessage(), 0, 300), 'Customers checked before it stopped' => $counts['customers_checked']],
+            );
+
+            return $run->fresh();
+        }
+
+        $run = $run->fresh();
+        $this->report($run);
+
+        return $run;
+    }
+
+    public function resolve(ReconciliationItem $item, Admin $admin, string $notes): ReconciliationItem
+    {
+        if ($item->status === 'resolved') {
+            throw ValidationException::withMessages(['notes' => ['This item is already resolved.']]);
+        }
+
+        $item->forceFill([
+            'status' => 'resolved',
+            'resolved_by_admin_id' => $admin->id,
+            'resolution_notes' => mb_substr(trim($notes), 0, 1000),
+            'resolved_at' => now(),
+        ])->save();
+
+        return $item->fresh();
+    }
+
+    // ─────────────────────────────────────────────────────────────────────
+
+    private function customers(string $scope)
+    {
+        $query = User::query()
+            ->whereNotNull('vfd_account_number')
+            ->where('vfd_account_number', '!=', '');
+
+        if ($scope === ReconciliationRun::SCOPE_ACTIVE) {
+            $since = now()->subHours(max(1, (int) config('wallet_guard.active_hours', 48)));
+
+            $query->where(fn ($q) => $q
+                ->where('last_login_at', '>=', $since)
+                ->orWhereIn('id', Transaction::select('user_id')->where('created_at', '>=', $since)));
+        }
+
+        return $query->orderBy('id');
+    }
+
+    private function checkCustomer(ReconciliationRun $run, User $user, array &$counts, array &$totals): void
+    {
+        $counts['customers_checked']++;
+        $wallet = $this->money($user->ngn_balance);
+        $totals['wallet'] = $this->add($totals['wallet'], $wallet);
+
+        $enquiry = $this->vfd->accountEnquiry((string) $user->vfd_account_number);
+
+        if (!($enquiry['success'] ?? false)) {
+            $counts['unreachable']++;
+            $this->item($run, $user, $wallet, null, ReconciliationItem::UNREACHABLE, null);
+
+            return;
+        }
+
+        $vfd = $this->money($enquiry['account_balance']);
+        $totals['vfd'] = $this->add($totals['vfd'], $vfd);
+
+        if ($this->kobo($vfd) === $this->kobo($wallet)) {
+            $counts['matched']++;
+            $this->closeCleared($run, $user);
+
+            return;
+        }
+
+        $inFlight = $this->inFlight($user);
+        $outcome = $inFlight ? ReconciliationItem::IN_PROGRESS : ReconciliationItem::DIFFERENCE;
+        $counts[$outcome === ReconciliationItem::IN_PROGRESS ? 'in_progress' : 'differences']++;
+
+        $item = $this->item($run, $user, $wallet, $vfd, $outcome, $inFlight ?: null);
+
+        if ($outcome === ReconciliationItem::DIFFERENCE && $item->is_new) {
+            $this->newDifferences[$item->id] = [
+                'Customer' => trim(($user->first_name ?? '') . ' ' . ($user->last_name ?? '')) . ' (@' . $user->username . ')',
+                'VFD account' => (string) $user->vfd_account_number,
+                'Wallet' => '₦' . number_format((float) $wallet, 2),
+                'VFD' => '₦' . number_format((float) $vfd, 2),
+                'Action' => $this->kobo($wallet) > $this->kobo($vfd) ? 'Wallet higher' : 'VFD higher',
+            ];
+        }
+
+        if ($outcome === ReconciliationItem::DIFFERENCE && $this->kobo($wallet) > $this->kobo($vfd)) {
+            if ($this->freezeIfConfirmed($user, $item)) {
+                $counts['wallets_frozen']++;
+
+                if (isset($this->newDifferences[$item->id])) {
+                    $this->newDifferences[$item->id]['Action'] = 'Wallet higher: FROZEN';
+                } else {
+                    $this->newDifferences[$item->id] = [
+                        'Customer' => trim(($user->first_name ?? '') . ' ' . ($user->last_name ?? '')) . ' (@' . $user->username . ')',
+                        'VFD account' => (string) $user->vfd_account_number,
+                        'Wallet' => '₦' . number_format((float) $wallet, 2),
+                        'VFD' => '₦' . number_format((float) $vfd, 2),
+                        'Action' => 'Wallet higher: FROZEN',
+                    ];
+                }
+            }
+        }
+    }
+
+    /**
+     * Wallet higher than VFD with nothing in flight. Checked once more with fresh
+     * numbers (a payment may have landed between the two reads), then frozen.
+     */
+    private function freezeIfConfirmed(User $user, ReconciliationItem $item): bool
+    {
+        if (!config('wallet_guard.auto_freeze', true) || $user->wallet_frozen_at !== null) {
+            return false;
+        }
+
+        $threshold = (int) round(((float) config('wallet_guard.freeze_threshold', 1)) * 100);
+        $fresh = $user->fresh();
+
+        if (!$fresh || $this->inFlight($fresh) !== []) {
+            return false;
+        }
+
+        $enquiry = $this->vfd->accountEnquiry((string) $fresh->vfd_account_number);
+
+        if (!($enquiry['success'] ?? false)) {
+            return false;
+        }
+
+        $wallet = $this->money($fresh->ngn_balance);
+        $vfd = $this->money($enquiry['account_balance']);
+
+        if ($this->kobo($wallet) - $this->kobo($vfd) < max(1, $threshold)) {
+            return false;
+        }
+
+        $freeze = $this->guard->freeze(
+            $fresh,
+            'Wallet ₦' . number_format((float) $wallet, 2) . ' is higher than the VFD account ₦' . number_format((float) $vfd, 2)
+                . ' with nothing waiting for the bank (reconciliation run #' . $item->reconciliation_run_id . ').',
+            $item,
+            $wallet,
+            $vfd,
+        );
+
+        if (!$freeze) {
+            return false;
+        }
+
+        $item->forceFill(['froze_wallet' => true])->save();
+
+        return true;
+    }
+
+    /** The customer matches VFD again: earlier open items for them are closed. */
+    private function closeCleared(ReconciliationRun $run, User $user): void
+    {
+        ReconciliationItem::where('user_id', $user->id)
+            ->where('status', 'open')
+            ->where('reconciliation_run_id', '<', $run->id)
+            ->update([
+                'status' => 'resolved',
+                'resolution_notes' => "Matched VFD again in run #{$run->id}.",
+                'resolved_at' => now(),
+                'updated_at' => now(),
+            ]);
+    }
+
+    /** Anything for this customer still waiting for the bank (also used by WalletBalanceService). */
+    public function inFlight(User $user): array
+    {
+        $found = [
+            'savings_movements' => SavingsMovement::where('user_id', $user->id)->where('status', SavingsMovement::RESERVED)->count(),
+            'transfers' => TransferOrder::where('user_id', $user->id)->where('status', TransferOrder::PENDING)->count(),
+            'transfer_fees' => TransferOrder::where('user_id', $user->id)->where('fee_status', TransferOrder::FEE_PENDING)->count(),
+            'conversions' => CurrencyConversion::where('user_id', $user->id)->where('status', CurrencyConversion::RESERVED)->count(),
+            'bill_payments' => BillPayment::where('user_id', $user->id)
+                ->whereIn('status', [BillPayment::CHARGING, BillPayment::RESERVED, BillPayment::REFUND_PENDING])
+                ->count(),
+            'card_payments' => CardOperation::where('user_id', $user->id)
+                ->whereIn('status', [CardOperation::CHARGING, CardOperation::RESERVED, CardOperation::REFUND_PENDING])
+                ->count(),
+            'deposits' => $this->depositsTrackPerUser()
+                ? VfdInwardCredit::where('user_id', $user->id)->whereIn('status', ['received', 'held'])->count()
+                : 0,
+        ];
+
+        return array_filter($found);
+    }
+
+    private function item(ReconciliationRun $run, User $user, string $wallet, ?string $vfd, string $outcome, ?array $inFlight): ReconciliationItem
+    {
+        // New = not already open for this customer from an earlier run (so the 30-minute
+        // check does not email about the same customer every half hour).
+        $alreadyOpen = ReconciliationItem::where('user_id', $user->id)
+            ->where('outcome', $outcome)
+            ->where('status', 'open')
+            ->where('reconciliation_run_id', '<', $run->id)
+            ->exists();
+
+        return ReconciliationItem::create([
+            'reconciliation_run_id' => $run->id,
+            'user_id' => $user->id,
+            'vfd_account_number' => (string) $user->vfd_account_number,
+            'wallet_balance' => $wallet,
+            'vfd_balance' => $vfd,
+            'difference' => $vfd === null ? null : $this->fromKobo($this->kobo($vfd) - $this->kobo($wallet)),
+            'outcome' => $outcome,
+            'is_new' => !$alreadyOpen,
+            'in_flight' => $inFlight,
+        ]);
+    }
+
+    /**
+     * Emails:
+     *   new differences or freezes (any run)          alert straight away
+     *   the nightly full run (scheduled, scope all)   a summary every night, even when all is well
+     */
+    private function report(ReconciliationRun $run): void
+    {
+        $nightly = $run->trigger === 'schedule' && $run->scope === ReconciliationRun::SCOPE_ALL;
+        $new = array_values($this->newDifferences);
+
+        if ($new === [] && !$nightly) {
+            return;
+        }
+
+        if ($new !== []) {
+            Log::critical("Reconciliation #{$run->id}: " . count($new) . " new difference(s), {$run->wallets_frozen} wallet(s) frozen");
+        }
+
+        $subject = $new !== []
+            ? ($run->wallets_frozen > 0 ? "{$run->wallets_frozen} wallet(s) frozen, " : '') . count($new) . ' new wallet difference(s)'
+            : 'Nightly reconciliation: all clear';
+
+        $this->alerts->send(
+            $subject,
+            $new !== []
+                ? 'These customers\' wallets do not match their VFD accounts, with nothing waiting for the bank. A wallet higher than VFD is frozen so the customer cannot spend money that is not there; compliance lifts the freeze from the customer page once it is explained.'
+                : 'Every customer wallet checked tonight matches VFD, or is only waiting for the bank.',
+            [
+                'Run' => '#' . $run->id . ' (' . ($run->scope === ReconciliationRun::SCOPE_ACTIVE ? 'recently active customers' : 'every customer') . ')',
+                'Customers checked' => $run->customers_checked,
+                'Matched' => $run->matched,
+                'Differences (nothing in flight)' => $run->differences,
+                'Wallets frozen this run' => $run->wallets_frozen,
+                'Waiting for the bank' => $run->in_progress,
+                'VFD did not answer' => $run->unreachable,
+            ],
+            $new,
+            $new !== [] ? 'Open the dashboard > Reconciliation to resolve each difference.' : null,
+        );
+    }
+
+    private function money(mixed $value): string
+    {
+        return $this->fromKobo($this->kobo($value));
+    }
+
+    /** Whole kobo, so comparisons never suffer from floating point. */
+    private function kobo(mixed $value): int
+    {
+        return (int) round(((float) $value) * 100);
+    }
+
+    private function fromKobo(int $kobo): string
+    {
+        $sign = $kobo < 0 ? '-' : '';
+        $kobo = abs($kobo);
+
+        return $sign . intdiv($kobo, 100) . '.' . str_pad((string) ($kobo % 100), 2, '0', STR_PAD_LEFT);
+    }
+
+    private function add(string $a, string $b): string
+    {
+        return $this->fromKobo($this->kobo($a) + $this->kobo($b));
+    }
+
+    private ?bool $depositsPerUser = null;
+
+    /** Only count held deposits if the inward credits table links them to a customer. */
+    private function depositsTrackPerUser(): bool
+    {
+        return $this->depositsPerUser ??= Schema::hasColumn('vfd_inward_credits', 'user_id');
+    }
+}
+=== app/Console/Commands/ReconcileVfd.php ===
+<?php
+
+namespace App\Console\Commands;
+
+use App\Models\ReconciliationRun;
+use App\Services\ReconciliationService;
+use Illuminate\Console\Command;
+use Illuminate\Validation\ValidationException;
+
+/**
+ * Scheduled wallet-versus-VFD checks, run directly on the worker.
+ *
+ *   reconcile:vfd            every customer (nightly)
+ *   reconcile:vfd --active   customers active recently (every 30 minutes)
+ */
+class ReconcileVfd extends Command
+{
+    protected $signature = 'reconcile:vfd {--active : Only customers who logged in or moved money recently}';
+
+    protected $description = 'Compare customer wallets with their VFD balances; freeze wallets higher than VFD';
+
+    public function handle(ReconciliationService $reconciliation): int
+    {
+        if (!config('vfd.enabled')) {
+            $this->info('VFD is switched off; nothing to check.');
+
+            return self::SUCCESS;
+        }
+
+        $scope = $this->option('active') ? ReconciliationRun::SCOPE_ACTIVE : ReconciliationRun::SCOPE_ALL;
+
+        try {
+            $run = $reconciliation->start('schedule', null, $scope);
+        } catch (ValidationException) {
+            $this->warn('A reconciliation is already running.');
+
+            return self::SUCCESS;
+        }
+
+        $run = $reconciliation->run($run);
+
+        $this->info("Run #{$run->id} ({$scope}) {$run->status}: {$run->customers_checked} checked, {$run->matched} matched, {$run->differences} differences, {$run->wallets_frozen} frozen, {$run->in_progress} in progress, {$run->unreachable} unreachable.");
+
+        return self::SUCCESS;
+    }
+}
+=== app/Console/Commands/SettlePendingVfd.php ===
+<?php
+
+namespace App\Console\Commands;
+
+use App\Models\VfdTransfer;
+use App\Services\Vfd\VfdMoveService;
+use Illuminate\Console\Command;
+use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Facades\Mail;
+
+/**
+ * Re-asks VFD about transfers still pending (timeouts, "in progress" answers,
+ * crashes after VFD answered). Each one that settles fires VfdTransferSettled,
+ * which the savings and transfer code use to finish their side.
+ *
+ * Scheduled every 5 minutes. Safe to run by hand any time:
+ *   php artisan vfd:settle-pending
+ *   php artisan vfd:settle-pending --min-age=0
+ */
+class SettlePendingVfd extends Command
+{
+    private const ALERT_AFTER_MINUTES = 60;
+
+    protected $signature = 'vfd:settle-pending {--min-age=120 : Only transfers older than this many seconds} {--limit=100}';
+    protected $description = 'Re-check pending VFD transfers and settle them';
+
+    public function handle(VfdMoveService $moves): int
+    {
+        if (!config('vfd.enabled')) {
+            $this->info('VFD integration is switched off: nothing to settle.');
+            return self::SUCCESS;
+        }
+
+        $stats = ['checked' => 0, 'settled' => 0, 'still_pending' => 0, 'errors' => 0];
+
+        $pending = VfdTransfer::where('status', VfdTransfer::PENDING)
+            ->where('created_at', '<=', now()->subSeconds((int) $this->option('min-age')))
+            ->orderBy('id')
+            ->limit((int) $this->option('limit'))
+            ->get();
+
+        foreach ($pending as $transfer) {
+            $stats['checked']++;
+
+            try {
+                $fresh = $moves->recheck($transfer);
+
+                if ($fresh->isPending()) {
+                    $stats['still_pending']++;
+                    $this->alertIfStale($fresh);
+                } else {
+                    $stats['settled']++;
+                }
+            } catch (\Throwable $e) {
+                $stats['errors']++;
+                report($e);
+            }
+        }
+
+        $this->table(['checked', 'settled', 'still pending', 'errors'], [[
+            $stats['checked'], $stats['settled'], $stats['still_pending'], $stats['errors'],
+        ]]);
+
+        Log::info('VFD settlement run finished', $stats);
+
+        return $stats['errors'] > 0 ? self::FAILURE : self::SUCCESS;
+    }
+
+    /** One email per transfer, once it has been unresolved for an hour. */
+    private function alertIfStale(VfdTransfer $transfer): void
+    {
+        if ($transfer->stale_alerted_at || $transfer->created_at->gt(now()->subMinutes(self::ALERT_AFTER_MINUTES))) {
+            return;
+        }
+
+        $transfer->forceFill(['stale_alerted_at' => now()])->save();
+
+        $to = config('vfd.alert_email');
+
+        if (!$to) {
+            Log::critical('VFD transfer unresolved for 1 hour+, and no VFD_ALERT_EMAIL / ADMIN_ALERT_EMAIL to notify', [
+                'reference' => $transfer->reference,
+            ]);
+            return;
+        }
+
+        $body = implode("\n", [
+            'A VFD transfer has been pending for over an hour. VFD has not confirmed success or failure.',
+            '',
+            'Reference:  ' . $transfer->reference,
+            'Direction:  ' . $transfer->direction,
+            'Purpose:    ' . $transfer->purpose,
+            'Customer:   #' . $transfer->user_id,
+            'Amount:     NGN ' . number_format((float) $transfer->amount, 2),
+            'Created:    ' . $transfer->created_at->toDateTimeString(),
+            'Checks:     ' . $transfer->check_attempts,
+            '',
+            'Action: check the VFD statement for this reference, or contact VFD. Do not refund until VFD confirms it failed.',
+        ]);
+
+        try {
+            Mail::raw($body, fn ($m) => $m->to($to)->subject('SecureVest: VFD transfer unresolved for 1 hour+ (' . $transfer->reference . ')'));
+        } catch (\Throwable $e) {
+            report($e);
+        }
+    }
+}=== app/Services/PoolCheckService.php ===
+<?php
+
+namespace App\Services;
+
+use App\Models\BillPayment;
+use App\Models\CardOperation;
+use App\Models\PoolCheck;
+use App\Models\SavingsPlan;
+use App\Models\User;
+use App\Services\Vfd\VfdClient;
+
+/**
+ * Once a day: is the corporate account enough to cover what SecureVest owes?
+ *
+ *   owed = savings (saved + interest, active and matured plans)
+ *        + dollar balances, at the sell rate (what SecureVest pays to turn them back into Naira)
+ *        + refunds in progress (bills and card payments being sent back)
+ *
+ *   short     the corporate account holds less than that
+ *   dropping  it fell by more than wallet_guard.pool_drop_percent since the last check
+ *
+ * Admins are emailed a summary every day; the subject says when something is wrong.
+ */
+class PoolCheckService
+{
+    public function __construct(
+        private VfdClient $vfd,
+        private FxSettings $fx,
+        private AdminAlerts $alerts,
+    ) {}
+
+    public function run(bool $email = true): PoolCheck
+    {
+        $savings = round((float) SavingsPlan::whereIn('status', ['active', 'matured'])
+            ->where('currency', 'NGN')
+            ->selectRaw('COALESCE(SUM(saved_amount + interest_earned), 0) as total')
+            ->value('total'), 2);
+
+        $usd = round((float) User::sum('usd_balance'), 2);
+        $rate = (float) ($this->fx->all()['usd_sell_rate'] ?? 0);
+        $usdNgn = $rate > 0 ? round($usd * $rate, 2) : 0.0;
+
+        $refunds = round(
+            (float) BillPayment::where('status', BillPayment::REFUND_PENDING)->sum('amount')
+            + (float) CardOperation::where('status', CardOperation::REFUND_PENDING)->where('paid_in', 'NGN')->sum('ngn_amount'),
+            2,
+        );
+
+        $owed = round($savings + $usdNgn + $refunds, 2);
+
+        $corporate = null;
+        $account = (string) config('vfd.corporate_account');
+
+        if (config('vfd.enabled') && $account !== '') {
+            $enquiry = $this->vfd->accountEnquiry($account);
+            $corporate = ($enquiry['success'] ?? false) ? round((float) $enquiry['account_balance'], 2) : null;
+        }
+
+        $previous = PoolCheck::whereNotNull('corporate_balance')->latest('id')->first();
+        $change = ($corporate !== null && $previous && (float) $previous->corporate_balance > 0)
+            ? round((($corporate - (float) $previous->corporate_balance) / (float) $previous->corporate_balance) * 100, 2)
+            : null;
+
+        $dropLimit = (float) config('wallet_guard.pool_drop_percent', 20);
+
+        $status = match (true) {
+            $corporate === null => PoolCheck::UNAVAILABLE,
+            $corporate < $owed => PoolCheck::SHORT,
+            $change !== null && $change <= -$dropLimit => PoolCheck::DROPPING,
+            default => PoolCheck::OK,
+        };
+
+        $notes = [];
+        if ($corporate === null) {
+            $notes[] = config('vfd.enabled') ? 'VFD did not answer for the corporate account.' : 'VFD is switched off.';
+        }
+        if ($usd > 0 && $rate <= 0) {
+            $notes[] = 'No dollar sell rate is set, so dollar balances are not included in what is owed.';
+        }
+
+        $check = PoolCheck::create([
+            'status' => $status,
+            'corporate_balance' => $corporate,
+            'savings_owed' => $savings,
+            'usd_owed' => $usd,
+            'usd_rate' => $rate > 0 ? $rate : null,
+            'usd_owed_ngn' => $usdNgn,
+            'refunds_owed' => $refunds,
+            'total_owed' => $owed,
+            'cover' => $corporate !== null ? round($corporate - $owed, 2) : null,
+            'previous_balance' => $previous?->corporate_balance,
+            'change_percent' => $change,
+            'note' => $notes ? implode(' ', $notes) : null,
+        ]);
+
+        if ($email && $this->email($check)) {
+            $check->forceFill(['emailed_at' => now()])->save();
+        }
+
+        return $check->fresh();
+    }
+
+    private function email(PoolCheck $c): bool
+    {
+        $n = fn ($v) => $v === null ? '–' : '₦' . number_format((float) $v, 2);
+
+        $subject = match ($c->status) {
+            PoolCheck::SHORT => 'SHORT: corporate account is ' . $n(abs((float) $c->cover)) . ' below what is owed',
+            PoolCheck::DROPPING => 'Corporate account dropped ' . abs((float) $c->change_percent) . '% since the last check',
+            PoolCheck::UNAVAILABLE => 'Daily corporate account check: balance unavailable',
+            default => 'Daily corporate account check: covered',
+        };
+
+        return $this->alerts->send(
+            $subject,
+            'The corporate account at VFD compared with everything SecureVest owes customers.',
+            [
+                'Corporate account (VFD)' => $n($c->corporate_balance),
+                'Savings owed (with interest)' => $n($c->savings_owed),
+                'Dollar balances' => '$' . number_format((float) $c->usd_owed, 2) . ($c->usd_rate ? ' at ₦' . number_format((float) $c->usd_rate, 2) . ' = ' . $n($c->usd_owed_ngn) : ''),
+                'Refunds in progress' => $n($c->refunds_owed),
+                'Total owed' => $n($c->total_owed),
+                ($c->cover !== null && (float) $c->cover < 0 ? 'Shortfall' : 'Above what is owed') => $c->cover !== null ? $n(abs((float) $c->cover)) : '–',
+                'Change since last check' => $c->change_percent !== null ? ((float) $c->change_percent > 0 ? '+' : '') . $c->change_percent . '%' : '–',
+            ],
+            [],
+            match ($c->status) {
+                PoolCheck::SHORT => 'Top up the corporate account and find where the money went before customers withdraw.',
+                PoolCheck::DROPPING => 'Check the corporate account statement for unexpected debits.',
+                PoolCheck::UNAVAILABLE => $c->note,
+                default => null,
+            },
+        );
+    }
+}
+=== app/Http/Controllers/Admin/AdminSavingsController.php ===
+<?php
+
+namespace App\Http\Controllers\Admin;
+
+use App\Http\Controllers\Controller;
+use App\Models\SavingsMovement;
+use App\Models\SavingsPlan;
+use App\Services\SavingsSettingsService;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Validation\Rule;
+
+/**
+ * Savings on the dashboard (finance, support, super admin). Read-only.
+ *
+ *   GET admin/savings/summary
+ *   GET admin/savings/plans?type=&status=&search=&maturing_within=
+ *   GET admin/savings/movements?status=
+ */
+class AdminSavingsController extends Controller
+{
+    public function __construct(private SavingsSettingsService $settings) {}
+
+    public function summary()
+    {
+        $byType = SavingsPlan::where('status', 'active')
+            ->selectRaw('type, COUNT(*) as plans, COALESCE(SUM(saved_amount), 0) as saved, COALESCE(SUM(interest_earned), 0) as interest')
+            ->groupBy('type')
+            ->get()
+            ->keyBy('type');
+
+        $types = collect(['fixed', 'flexi', 'target'])->mapWithKeys(fn ($t) => [$t => [
+            'plans' => (int) ($byType[$t]->plans ?? 0),
+            'saved' => round((float) ($byType[$t]->saved ?? 0), 2),
+            'interest_earned' => round((float) ($byType[$t]->interest ?? 0), 2),
+        ]]);
+
+        // Interest Fixed plans will earn at maturity (simple interest, before tax).
+        $fixedInterestAtMaturity = (float) SavingsPlan::where('status', 'active')
+            ->where('type', 'fixed')
+            ->where('interest_disabled', false)
+            ->selectRaw('COALESCE(SUM(COALESCE(principal_amount, saved_amount) * COALESCE(interest_rate, 0) / 100 * COALESCE(tenure_days, 0) / 365), 0) as total')
+            ->value('total');
+
+        $wht = (float) $this->settings->get('withholding_tax_rate', 10);
+
+        $maturing = fn (int $days) => SavingsPlan::where('status', 'active')
+            ->where('type', 'fixed')
+            ->whereBetween('maturity_date', [now()->toDateString(), now()->addDays($days)->toDateString()])
+            ->selectRaw('COUNT(*) as plans, COALESCE(SUM(saved_amount), 0) as saved')
+            ->first();
+
+        $week = $maturing(7);
+        $month = $maturing(30);
+
+        $movements = SavingsMovement::whereIn('status', [SavingsMovement::RESERVED, SavingsMovement::REVIEW])
+            ->selectRaw('status, COUNT(*) as total, COALESCE(SUM(amount), 0) as amount')
+            ->groupBy('status')
+            ->get()
+            ->keyBy('status');
+
+        return response()->json([
+            'types' => $types,
+            'total_saved' => round($types->sum('saved'), 2),
+            'total_interest_earned' => round($types->sum('interest_earned'), 2),
+            'customers_saving' => SavingsPlan::where('status', 'active')->distinct()->count('user_id'),
+            'fixed_interest_at_maturity' => [
+                'gross' => round($fixedInterestAtMaturity, 2),
+                'withholding_tax_rate' => $wht,
+                'net' => round($fixedInterestAtMaturity * (1 - $wht / 100), 2),
+            ],
+            'maturing' => [
+                'next_7_days' => ['plans' => (int) $week->plans, 'saved' => round((float) $week->saved, 2)],
+                'next_30_days' => ['plans' => (int) $month->plans, 'saved' => round((float) $month->saved, 2)],
+            ],
+            'overdue_maturities' => SavingsPlan::where('status', 'active')->where('type', 'fixed')->where('maturity_date', '<', now()->toDateString())->count(),
+            'movements' => [
+                'waiting_for_bank' => ['count' => (int) ($movements[SavingsMovement::RESERVED]->total ?? 0), 'amount' => round((float) ($movements[SavingsMovement::RESERVED]->amount ?? 0), 2)],
+                'needs_review' => ['count' => (int) ($movements[SavingsMovement::REVIEW]->total ?? 0), 'amount' => round((float) ($movements[SavingsMovement::REVIEW]->amount ?? 0), 2)],
+            ],
+        ]);
+    }
+
+    public function plans(Request $request)
+    {
+        $data = $request->validate([
+            'type' => ['nullable', Rule::in(['fixed', 'flexi', 'target'])],
+            'status' => ['nullable', Rule::in(['active', 'completed', 'cancelled', 'withdrawn', 'matured'])],
+            'search' => ['nullable', 'string', 'max:100'],
+            'maturing_within' => ['nullable', 'integer', 'min:1', 'max:365'],
+        ]);
+
+        $query = SavingsPlan::with('user:id,username,first_name,last_name,email');
+
+        if (!empty($data['type'])) {
+            $query->where('type', $data['type']);
+        }
+
+        $query->where('status', $data['status'] ?? 'active');
+
+        if (!empty($data['search'])) {
+            $search = trim($data['search']);
+            $query->whereHas('user', fn ($q) => $q->where('username', 'like', "%{$search}%")
+                ->orWhere('email', 'like', "%{$search}%")
+                ->orWhere('first_name', 'like', "%{$search}%")
+                ->orWhere('last_name', 'like', "%{$search}%"));
+        }
+
+        if (!empty($data['maturing_within'])) {
+            $query->where('type', 'fixed')
+                ->whereBetween('maturity_date', [now()->toDateString(), now()->addDays((int) $data['maturing_within'])->toDateString()])
+                ->orderBy('maturity_date');
+        } else {
+            $query->orderByDesc('id');
+        }
+
+        return response()->json(['plans' => $query->paginate(25)]);
+    }
+
+    public function movements(Request $request)
+    {
+        $data = $request->validate([
+            'status' => ['nullable', Rule::in([SavingsMovement::RESERVED, SavingsMovement::COMPLETED, SavingsMovement::REVERSED, SavingsMovement::REVIEW])],
+        ]);
+
+        $query = SavingsMovement::with(['user:id,username,first_name,last_name,email', 'plan:id,title,type,status'])
+            ->orderByDesc('id');
+
+        if (!empty($data['status'])) {
+            $query->where('status', $data['status']);
+        }
+
+        return response()->json(['movements' => $query->paginate(25)]);
+    }
+}
+=== app/Http/Controllers/Admin/AdminBillPaymentsController.php ===
+<?php
+
+namespace App\Http\Controllers\Admin;
+
+use App\Exceptions\WalletBusyException;
+use App\Http\Controllers\Controller;
+use App\Models\BillPayment;
+use App\Services\Bills\BillPaymentService;
+use Illuminate\Http\Request;
+use Illuminate\Validation\Rule;
+
+/**
+ * Finance and super admin.
+ *
+ *   GET  admin/bill-payments?status=&type=&search=
+ *   GET  admin/bill-payments/summary
+ *   GET  admin/bill-payments/{bill}
+ *   POST admin/bill-payments/{bill}/resolve   {happened, notes, token?}
+ *        Only for 'review' bills, after checking the provider's dashboard.
+ */
+class AdminBillPaymentsController extends Controller
+{
+    public function __construct(private BillPaymentService $bills) {}
+
+    public function summary()
+    {
+        $today = now()->startOfDay();
+
+        $completedToday = BillPayment::where('status', BillPayment::COMPLETED)->where('completed_at', '>=', $today);
+
+        return response()->json([
+            'today' => [
+                'count' => (clone $completedToday)->count(),
+                'amount' => (float) (clone $completedToday)->sum('amount'),
+                'profit' => (float) (clone $completedToday)->sum('profit'),
+            ],
+            'needs_review' => [
+                'count' => BillPayment::where('status', BillPayment::REVIEW)->count(),
+                'amount' => (float) BillPayment::where('status', BillPayment::REVIEW)->sum('amount'),
+            ],
+            'waiting_for_bank' => [
+                'count' => BillPayment::whereIn('status', [BillPayment::CHARGING, BillPayment::RESERVED, BillPayment::REFUND_PENDING])->count(),
+                'amount' => (float) BillPayment::whereIn('status', [BillPayment::CHARGING, BillPayment::RESERVED, BillPayment::REFUND_PENDING])->sum('amount'),
+            ],
+        ]);
+    }
+
+    public function index(Request $request)
+    {
+        $data = $request->validate([
+            'status' => ['nullable', Rule::in([
+                BillPayment::CHARGING, BillPayment::RESERVED, BillPayment::CHARGED, BillPayment::COMPLETED,
+                BillPayment::REFUND_PENDING, BillPayment::REVERSED, BillPayment::REVIEW,
+            ])],
+            'type' => ['nullable', Rule::in(BillPayment::TYPES)],
+            'search' => ['nullable', 'string', 'max:100'],
+        ]);
+
+        $bills = BillPayment::with('user:id,username,first_name,last_name,email')
+            ->when($data['status'] ?? null, fn ($q, $v) => $q->where('status', $v))
+            ->when($data['type'] ?? null, fn ($q, $v) => $q->where('type', $v))
+            ->when($data['search'] ?? null, fn ($q, $v) => $q->where(fn ($w) => $w
+                ->where('reference', 'like', "%{$v}%")
+                ->orWhere('recipient', 'like', "%{$v}%")))
+            ->orderByDesc('id')
+            ->paginate(25);
+
+        return response()->json(['bill_payments' => $bills]);
+    }
+
+    public function show(BillPayment $bill)
+    {
+        $bill->load(['user:id,username,first_name,last_name,email,phone_number', 'reviewedBy:id,name,email', 'billProvider:id,name,category,code']);
+
+        return response()->json([
+            'bill_payment' => $bill->makeVisible('provider_response'),
+        ]);
+    }
+
+    public function resolve(Request $request, BillPayment $bill)
+    {
+        $data = $request->validate([
+            'happened' => ['required', 'boolean'],
+            'notes' => ['required', 'string', 'min:10', 'max:1000'],
+            'token' => ['nullable', 'string', 'max:100'],
+        ]);
+
+        try {
+            $bill = $this->bills->resolveReview($bill, (bool) $data['happened'], $request->user(), $data['notes'], $data['token'] ?? null);
+        } catch (WalletBusyException $e) {
+            return response()->json(['message' => $e->getMessage()], 429);
+        }
+
+        return response()->json([
+            'message' => $data['happened'] ? 'Marked as delivered.' : 'Refunded to the customer.',
+            'bill_payment' => $bill,
+        ]);
+    }
+}

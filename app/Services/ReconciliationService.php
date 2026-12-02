@@ -15,6 +15,7 @@ use App\Models\TransferOrder;
 use App\Models\User;
 use App\Models\VfdInwardCredit;
 use App\Services\Vfd\VfdClient;
+use App\Support\TestAccounts;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Schema;
 use Illuminate\Validation\ValidationException;
@@ -117,7 +118,8 @@ class ReconciliationService
 
                 $extra = [
                     'corporate_balance' => $corporate,
-                    'savings_liability' => round((float) SavingsPlan::whereIn('status', ['active', 'matured'])
+                    'savings_liability' => round((float) SavingsPlan::whereNotIn('user_id', TestAccounts::ids())
+                        ->whereIn('status', ['active', 'matured'])
                         ->where('currency', 'NGN')
                         ->selectRaw('COALESCE(SUM(saved_amount + interest_earned), 0) as total')
                         ->value('total'), 2),
@@ -175,6 +177,7 @@ class ReconciliationService
     private function customers(string $scope)
     {
         $query = User::query()
+            ->where('is_tester', false)
             ->whereNotNull('vfd_account_number')
             ->where('vfd_account_number', '!=', '');
 

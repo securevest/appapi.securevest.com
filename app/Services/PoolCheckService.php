@@ -8,6 +8,7 @@ use App\Models\PoolCheck;
 use App\Models\SavingsPlan;
 use App\Models\User;
 use App\Services\Vfd\VfdClient;
+use App\Support\TestAccounts;
 
 /**
  * Once a day: is the corporate account enough to cover what SecureVest owes?
@@ -31,18 +32,19 @@ class PoolCheckService
 
     public function run(bool $email = true): PoolCheck
     {
-        $savings = round((float) SavingsPlan::whereIn('status', ['active', 'matured'])
+        $savings = round((float) SavingsPlan::whereNotIn('user_id', TestAccounts::ids())
+            ->whereIn('status', ['active', 'matured'])
             ->where('currency', 'NGN')
             ->selectRaw('COALESCE(SUM(saved_amount + interest_earned), 0) as total')
             ->value('total'), 2);
 
-        $usd = round((float) User::sum('usd_balance'), 2);
+        $usd = round((float) User::where('is_tester', false)->sum('usd_balance'), 2);
         $rate = (float) ($this->fx->all()['usd_sell_rate'] ?? 0);
         $usdNgn = $rate > 0 ? round($usd * $rate, 2) : 0.0;
 
         $refunds = round(
-            (float) BillPayment::where('status', BillPayment::REFUND_PENDING)->sum('amount')
-            + (float) CardOperation::where('status', CardOperation::REFUND_PENDING)->where('paid_in', 'NGN')->sum('ngn_amount'),
+            (float) BillPayment::whereNotIn('user_id', TestAccounts::ids())->where('status', BillPayment::REFUND_PENDING)->sum('amount')
+            + (float) CardOperation::whereNotIn('user_id', TestAccounts::ids())->where('status', CardOperation::REFUND_PENDING)->where('paid_in', 'NGN')->sum('ngn_amount'),
             2,
         );
 

@@ -4,6 +4,8 @@ namespace App\Services;
 
 use App\Models\Tester;
 use App\Models\User;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Str;
 
 /**
  * Testers: emails the admins allow to try the app while VFD is off.
@@ -58,6 +60,54 @@ class TesterService
     public function accountFor(Tester $tester): ?User
     {
         return User::withTrashed()->whereRaw('lower(email) = ?', [$tester->email])->first();
+    }
+
+    /**
+     * Ends testing: every test account is closed and the testers list is cleared.
+     *
+     * A closed account cannot sign in, has no VFD account number and gives its
+     * email and username back, so the person can sign up for real later. The
+     * account is soft-deleted, so it drops out of reconciliation and the
+     * customer list; its history stays in the ledger.
+     *
+     * @return int how many accounts were closed
+     */
+    public function endTesting(?string $reason = null): int
+    {
+        $closed = 0;
+
+        DB::transaction(function () use (&$closed, $reason) {
+            User::where('is_tester', true)->lockForUpdate()->get()->each(function (User $user) use (&$closed, $reason) {
+                $this->close($user, $reason);
+                $closed++;
+            });
+
+            Tester::query()->delete();
+        });
+
+        return $closed;
+    }
+
+    private function close(User $user, ?string $reason): void
+    {
+        $user->tokens()->delete();
+
+        $user->forceFill([
+            'status' => 'deactivated',
+            'email' => 'closed-' . $user->id . '-' . Str::lower(Str::random(6)) . '@closed.securevest.invalid',
+            'username' => 'closed' . $user->id . Str::lower(Str::random(4)),
+            'phone_number' => null,
+            'vfd_account_number' => null,
+            'device_token' => null,
+        ])->save();
+
+        ActivityLogger::log(
+            userId: $user->id,
+            action: 'test_account_closed',
+            description: 'Test account closed (end of testing)' . ($reason ? ': ' . mb_substr($reason, 0, 300) : ''),
+        );
+
+        $user->delete();
     }
 
     public function openCount(): int

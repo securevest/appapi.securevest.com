@@ -76,6 +76,22 @@ class AdminTestersController extends Controller
         ]);
     }
 
+    public function end(Request $request): JsonResponse
+    {
+        $data = $request->validate([
+            'reason' => ['required', 'string', 'min:10', 'max:500'],
+        ]);
+
+        $closed = $this->testers->endTesting(trim($data['reason']));
+
+        return response()->json([
+            'message' => $closed === 0
+                ? 'Testing ended. The testers list is cleared.'
+                : "Testing ended. {$closed} test account" . ($closed === 1 ? ' was' : 's were') . ' closed and the testers list is cleared.',
+            'closed' => $closed,
+        ]);
+    }
+
     public function destroy(Tester $tester): JsonResponse
     {
         if ($this->testers->accountFor($tester)) {

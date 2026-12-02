@@ -6,6 +6,7 @@ use App\Exceptions\WalletBusyException;
 use App\Http\Controllers\Controller;
 use App\Models\BillPayment;
 use App\Services\Bills\BillPaymentService;
+use App\Support\TestAccounts;
 use Illuminate\Http\Request;
 use Illuminate\Validation\Rule;
 
@@ -26,7 +27,7 @@ class AdminBillPaymentsController extends Controller
     {
         $today = now()->startOfDay();
 
-        $completedToday = BillPayment::where('status', BillPayment::COMPLETED)->where('completed_at', '>=', $today);
+        $completedToday = BillPayment::whereNotIn('user_id', TestAccounts::ids())->where('status', BillPayment::COMPLETED)->where('completed_at', '>=', $today);
 
         return response()->json([
             'today' => [
@@ -35,12 +36,12 @@ class AdminBillPaymentsController extends Controller
                 'profit' => (float) (clone $completedToday)->sum('profit'),
             ],
             'needs_review' => [
-                'count' => BillPayment::where('status', BillPayment::REVIEW)->count(),
-                'amount' => (float) BillPayment::where('status', BillPayment::REVIEW)->sum('amount'),
+                'count' => BillPayment::whereNotIn('user_id', TestAccounts::ids())->where('status', BillPayment::REVIEW)->count(),
+                'amount' => (float) BillPayment::whereNotIn('user_id', TestAccounts::ids())->where('status', BillPayment::REVIEW)->sum('amount'),
             ],
             'waiting_for_bank' => [
-                'count' => BillPayment::whereIn('status', [BillPayment::CHARGING, BillPayment::RESERVED, BillPayment::REFUND_PENDING])->count(),
-                'amount' => (float) BillPayment::whereIn('status', [BillPayment::CHARGING, BillPayment::RESERVED, BillPayment::REFUND_PENDING])->sum('amount'),
+                'count' => BillPayment::whereNotIn('user_id', TestAccounts::ids())->whereIn('status', [BillPayment::CHARGING, BillPayment::RESERVED, BillPayment::REFUND_PENDING])->count(),
+                'amount' => (float) BillPayment::whereNotIn('user_id', TestAccounts::ids())->whereIn('status', [BillPayment::CHARGING, BillPayment::RESERVED, BillPayment::REFUND_PENDING])->sum('amount'),
             ],
         ]);
     }

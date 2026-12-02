@@ -6,6 +6,7 @@ use App\Http\Controllers\Controller;
 use App\Models\SavingsMovement;
 use App\Models\SavingsPlan;
 use App\Services\SavingsSettingsService;
+use App\Support\TestAccounts;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\Rule;
@@ -23,7 +24,7 @@ class AdminSavingsController extends Controller
 
     public function summary()
     {
-        $byType = SavingsPlan::where('status', 'active')
+        $byType = SavingsPlan::whereNotIn('user_id', TestAccounts::ids())->where('status', 'active')
             ->selectRaw('type, COUNT(*) as plans, COALESCE(SUM(saved_amount), 0) as saved, COALESCE(SUM(interest_earned), 0) as interest')
             ->groupBy('type')
             ->get()
@@ -36,7 +37,7 @@ class AdminSavingsController extends Controller
         ]]);
 
         // Interest Fixed plans will earn at maturity (simple interest, before tax).
-        $fixedInterestAtMaturity = (float) SavingsPlan::where('status', 'active')
+        $fixedInterestAtMaturity = (float) SavingsPlan::whereNotIn('user_id', TestAccounts::ids())->where('status', 'active')
             ->where('type', 'fixed')
             ->where('interest_disabled', false)
             ->selectRaw('COALESCE(SUM(COALESCE(principal_amount, saved_amount) * COALESCE(interest_rate, 0) / 100 * COALESCE(tenure_days, 0) / 365), 0) as total')
@@ -44,7 +45,7 @@ class AdminSavingsController extends Controller
 
         $wht = (float) $this->settings->get('withholding_tax_rate', 10);
 
-        $maturing = fn (int $days) => SavingsPlan::where('status', 'active')
+        $maturing = fn (int $days) => SavingsPlan::whereNotIn('user_id', TestAccounts::ids())->where('status', 'active')
             ->where('type', 'fixed')
             ->whereBetween('maturity_date', [now()->toDateString(), now()->addDays($days)->toDateString()])
             ->selectRaw('COUNT(*) as plans, COALESCE(SUM(saved_amount), 0) as saved')
@@ -53,7 +54,7 @@ class AdminSavingsController extends Controller
         $week = $maturing(7);
         $month = $maturing(30);
 
-        $movements = SavingsMovement::whereIn('status', [SavingsMovement::RESERVED, SavingsMovement::REVIEW])
+        $movements = SavingsMovement::whereNotIn('user_id', TestAccounts::ids())->whereIn('status', [SavingsMovement::RESERVED, SavingsMovement::REVIEW])
             ->selectRaw('status, COUNT(*) as total, COALESCE(SUM(amount), 0) as amount')
             ->groupBy('status')
             ->get()
@@ -63,7 +64,7 @@ class AdminSavingsController extends Controller
             'types' => $types,
             'total_saved' => round($types->sum('saved'), 2),
             'total_interest_earned' => round($types->sum('interest_earned'), 2),
-            'customers_saving' => SavingsPlan::where('status', 'active')->distinct()->count('user_id'),
+            'customers_saving' => SavingsPlan::whereNotIn('user_id', TestAccounts::ids())->where('status', 'active')->distinct()->count('user_id'),
             'fixed_interest_at_maturity' => [
                 'gross' => round($fixedInterestAtMaturity, 2),
                 'withholding_tax_rate' => $wht,
@@ -73,7 +74,7 @@ class AdminSavingsController extends Controller
                 'next_7_days' => ['plans' => (int) $week->plans, 'saved' => round((float) $week->saved, 2)],
                 'next_30_days' => ['plans' => (int) $month->plans, 'saved' => round((float) $month->saved, 2)],
             ],
-            'overdue_maturities' => SavingsPlan::where('status', 'active')->where('type', 'fixed')->where('maturity_date', '<', now()->toDateString())->count(),
+            'overdue_maturities' => SavingsPlan::whereNotIn('user_id', TestAccounts::ids())->where('status', 'active')->where('type', 'fixed')->where('maturity_date', '<', now()->toDateString())->count(),
             'movements' => [
                 'waiting_for_bank' => ['count' => (int) ($movements[SavingsMovement::RESERVED]->total ?? 0), 'amount' => round((float) ($movements[SavingsMovement::RESERVED]->amount ?? 0), 2)],
                 'needs_review' => ['count' => (int) ($movements[SavingsMovement::REVIEW]->total ?? 0), 'amount' => round((float) ($movements[SavingsMovement::REVIEW]->amount ?? 0), 2)],

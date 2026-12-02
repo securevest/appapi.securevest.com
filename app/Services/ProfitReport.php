@@ -6,6 +6,7 @@ use App\Models\BillPayment;
 use App\Models\CurrencyConversion;
 use App\Models\TransferOrder;
 use App\Models\User;
+use App\Support\TestAccounts;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Support\Carbon;
 
@@ -130,17 +131,20 @@ class ProfitReport
             'bills' => BillPayment::query()
                 ->where('status', BillPayment::COMPLETED)
                 ->whereNotNull('profit')
+                ->whereNotIn('user_id', TestAccounts::ids())
                 ->whereBetween('completed_at', $range),
 
             'transfers' => TransferOrder::query()
                 ->where('status', TransferOrder::SUCCESSFUL)
                 ->where('kind', 'bank')
                 ->whereNotNull('profit')
+                ->whereNotIn('user_id', TestAccounts::ids())
                 ->whereBetween('completed_at', $range),
 
             'conversion' => CurrencyConversion::query()
                 ->where('status', CurrencyConversion::COMPLETED)
                 ->whereNotNull('profit')
+                ->whereNotIn('user_id', TestAccounts::ids())
                 ->whereBetween('completed_at', $range),
         };
     }

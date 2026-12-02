@@ -12,6 +12,7 @@ use App\Models\Transaction;
 use App\Models\User;
 use App\Models\WalletFreeze;
 use App\Services\VfdSwitch;
+use App\Support\TestAccounts;
 use Illuminate\Http\Request;
 use Illuminate\Support\Carbon;
 
@@ -60,7 +61,7 @@ class AdminOverviewController extends Controller
         }
 
         if ($can('finance')) {
-            $review = BillPayment::where('status', BillPayment::REVIEW);
+            $review = BillPayment::whereNotIn('user_id', TestAccounts::ids())->where('status', BillPayment::REVIEW);
 
             $data['attention']['bills_review'] = [
                 'count' => (clone $review)->count(),
@@ -78,7 +79,7 @@ class AdminOverviewController extends Controller
 
         if ($can('finance', 'compliance')) {
             $data['attention']['frozen_wallets'] = [
-                'count' => WalletFreeze::whereNull('unfrozen_at')->distinct('user_id')->count('user_id'),
+                'count' => WalletFreeze::whereNotIn('user_id', TestAccounts::ids())->whereNull('unfrozen_at')->distinct('user_id')->count('user_id'),
             ];
         }
 
@@ -88,21 +89,23 @@ class AdminOverviewController extends Controller
     private function customers(Carbon $today): array
     {
         $byTier = User::query()
+            ->where('is_tester', false)
             ->selectRaw('tier, COUNT(*) as total')
             ->groupBy('tier')
             ->pluck('total', 'tier');
 
         return [
             'total' => (int) $byTier->sum(),
-            'new_today' => User::where('created_at', '>=', $today)->count(),
-            'new_7_days' => User::where('created_at', '>=', $today->copy()->subDays(6))->count(),
+            'new_today' => User::where('is_tester', false)->where('created_at', '>=', $today)->count(),
+            'new_7_days' => User::where('is_tester', false)->where('created_at', '>=', $today->copy()->subDays(6))->count(),
             'by_tier' => collect([0, 1, 2, 3])->mapWithKeys(fn ($t) => [(string) $t => (int) ($byTier[$t] ?? 0)]),
         ];
     }
 
     private function money(Carbon $today): array
     {
-        $base = Transaction::where('currency', 'NGN')
+        $base = Transaction::whereNotIn('user_id', TestAccounts::ids())
+            ->where('currency', 'NGN')
             ->where('status', 'successful')
             ->where('created_at', '>=', $today);
 
@@ -110,7 +113,7 @@ class AdminOverviewController extends Controller
             'money_in_today' => (float) (clone $base)->where('type', 'credit')->sum('amount'),
             'money_out_today' => (float) (clone $base)->where('type', 'debit')->sum('total_amount'),
             'transactions_today' => (clone $base)->count(),
-            'wallets_total' => (float) User::sum('ngn_balance'),
+            'wallets_total' => (float) User::where('is_tester', false)->sum('ngn_balance'),
         ];
     }
 
