@@ -29,6 +29,9 @@ use Illuminate\Validation\ValidationException;
  *   4. VFD creditFromPool  5. successful: credit the wallet | failed: restore the plan | pending: settle later
  *
  * The pre-check means a shortfall is refused before anything is recorded.
+ * Money IN counts towards the customer's daily limit (refused above it, and
+ * refused on Tier 0). It doesn't change wallet + savings, so the maximum
+ * balance isn't affected.
  * Penalties and withholding tax never leave the corporate account.
  * Finishing steps lock the rows and run only from 'reserved', so a movement
  * is finished exactly once, whether by the request or by the settlement job.
@@ -46,6 +49,7 @@ class SavingsFunding
         private VfdMoveService $moves,
         private VfdClient $vfd,
         private SavingsSettingsService $settings,
+        private TierLimitService $limits,
     ) {}
 
     // ═════════════════════════════════════════════════════════════════════
@@ -673,6 +677,9 @@ class SavingsFunding
             if ($amount <= 0) {
                 throw ValidationException::withMessages([$field => ['Nothing to add to this plan.']]);
             }
+
+            // Tier 0 refused; daily limit checked on the locked row, like transfers.
+            $this->limits->assertWithinLimit($wallet, $amount, $field);
 
             if ((float) $wallet->ngn_balance < $amount) {
                 throw ValidationException::withMessages([$field => ['Insufficient wallet balance.']]);

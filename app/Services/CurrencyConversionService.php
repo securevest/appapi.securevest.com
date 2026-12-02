@@ -191,12 +191,12 @@ class CurrencyConversionService
                         throw ValidationException::withMessages(['amount' => ['Insufficient dollar balance.']]);
                     }
 
+                    // The maximum covers the wallet AND savings.
                     $maxNgn = $this->limits->maxBalanceFor($locked);
 
-                    if ($maxNgn !== null && bccomp(bcadd($this->money($locked->ngn_balance), $ngn, 2), $this->money($maxNgn), 2) === 1) {
-                        throw ValidationException::withMessages(['amount' => [
-                            'This would take your Naira balance above ₦' . number_format((float) $maxNgn, 2) . ', the limit for your account level. Upgrade your account or convert less.',
-                        ]]);
+                    if ($maxNgn !== null) {
+                        $this->limits->assertCanHold($locked, (float) $ngn,
+                            'This would take what you hold in Naira (wallet and savings) above ₦' . number_format((float) $maxNgn, 2) . ', the limit for your account level. Upgrade your account or convert less.');
                     }
 
                     $debit = $this->post($locked, 'debit', 'USD', $usd, $reference . '-D', $narration, 'securevest', $request);

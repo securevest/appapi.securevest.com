@@ -13,6 +13,7 @@ class AmlAlert extends Model
         'velocity',
         'frequency',
         'risk_rating_high', // raised by risk scoring, not by a transaction rule
+        'tier_balance_exceeded', // money from another bank took the customer over their tier's maximum
     ];
 
     public const STATUSES = ['open', 'under_review', 'escalated', 'dismissed'];

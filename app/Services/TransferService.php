@@ -186,10 +186,8 @@ class TransferService
                 $this->limits->assertWithinLimit($from, $amount);
                 $this->assertBalance($from, $amount);
 
-                $max = $this->limits->maxBalanceFor($to);
-                if ($max !== null && round((float) $to->ngn_balance + $amount, 2) > $max) {
-                    throw ValidationException::withMessages(['amount' => ['The recipient cannot receive this amount at their current account level.']]);
-                }
+                // The recipient's maximum covers their wallet AND savings.
+                $this->limits->assertCanHold($to, $amount, 'The recipient cannot receive this amount at their current account level.');
 
                 $reference = 'TRF-' . Str::upper(Str::random(16));
 

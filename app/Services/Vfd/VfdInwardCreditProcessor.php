@@ -9,6 +9,7 @@ use App\Models\User;
 use App\Models\VfdInwardCredit;
 use App\Models\VfdTransfer;
 use App\Services\ActivityLogger;
+use App\Services\TierLimitService;
 use App\Services\TransactionHashService;
 use App\Support\WalletLock;
 use Illuminate\Support\Facades\DB;
@@ -23,6 +24,9 @@ use Illuminate\Support\Str;
  *   3. Under the customer's wallet lock, ask VFD for the live balance.
  *   4. Credit only if VFD's balance covers the wallet after this credit;
  *      otherwise hold and retry later.
+ *   5. The money has already arrived, so it is always credited. If it takes
+ *      the customer over their tier's maximum (wallet + savings), compliance
+ *      gets an AML alert to review.
  */
 class VfdInwardCreditProcessor
 {
@@ -32,6 +36,7 @@ class VfdInwardCreditProcessor
     public function __construct(
         private VfdClient $vfd,
         private TransactionHashService $hashes,
+        private TierLimitService $limits,
     ) {}
 
     /** Returns the credit's status afterwards. Never throws for expected outcomes. */
@@ -75,7 +80,7 @@ class VfdInwardCreditProcessor
 
         $live = round((float) $enquiry['account_balance'], 2);
 
-        return DB::transaction(function () use ($credit, $userId, $amount, $live) {
+        $status = DB::transaction(function () use ($credit, $userId, $amount, $live) {
             $user = User::whereKey($userId)->lockForUpdate()->firstOrFail();
             $locked = VfdInwardCredit::whereKey($credit->id)->lockForUpdate()->firstOrFail();
 
@@ -151,6 +156,17 @@ class VfdInwardCreditProcessor
 
             return VfdInwardCredit::CREDITED;
         });
+
+        // After the commit: the credit stands whatever happens here.
+        if ($status === VfdInwardCredit::CREDITED) {
+            $this->limits->flagIfOverMaxBalance(
+                User::findOrFail($userId),
+                'a ₦' . number_format($amount, 2) . ' bank deposit',
+                ['vfd_inward_credit_id' => $credit->id, 'amount' => $amount],
+            );
+        }
+
+        return $status;
     }
 
     /** Returns a reason if this credit is SecureVest's own money movement. */

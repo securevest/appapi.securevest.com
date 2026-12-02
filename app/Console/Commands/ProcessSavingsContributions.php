@@ -20,7 +20,8 @@ use Illuminate\Validation\ValidationException;
  *
  * The next contribution date moves forward once a contribution has been
  * attempted (completed, processing, or reversed by the bank), or when the
- * wallet is short. A busy wallet is skipped and picked up on a later run.
+ * wallet is short, or when it would go over the customer's daily limit
+ * (skipped for that day). A busy wallet is skipped and picked up on a later run.
  */
 class ProcessSavingsContributions extends Command
 {
@@ -99,14 +100,21 @@ class ProcessSavingsContributions extends Command
         } catch (ValidationException $e) {
             $message = collect($e->errors())->flatten()->first() ?? '';
 
-            if (str_contains($message, 'Insufficient')) {
-                Log::info("Skipped contribution for plan {$plan->id} ({$plan->type}): insufficient balance.");
+            $why = match (true) {
+                str_contains($message, 'Insufficient') => 'insufficient balance',
+                str_contains($message, 'daily transaction limit') => 'over the daily limit',
+                str_contains($message, 'verify your identity') => 'identity not verified',
+                default => null,
+            };
+
+            if ($why !== null) {
+                Log::info("Skipped contribution for plan {$plan->id} ({$plan->type}): {$why}.");
 
                 ActivityLogger::log(
                     userId: $user->id,
                     action: 'savings_contribution_skipped',
-                    description: "Insufficient balance for '{$plan->title}' contribution of ₦{$amount}",
-                    metadata: ['plan_id' => $plan->id, 'type' => $plan->type],
+                    description: "'{$plan->title}' contribution of ₦{$amount} skipped: {$why}",
+                    metadata: ['plan_id' => $plan->id, 'type' => $plan->type, 'reason' => $why],
                 );
 
                 $this->advanceNextContributionDate($plan->id);
