@@ -11,6 +11,7 @@ use App\Http\Controllers\Admin\AdminKycReviewsController;
 use App\Http\Controllers\Admin\AdminManagementController;
 use App\Http\Controllers\Admin\AdminMfaController;
 use App\Http\Controllers\Admin\AdminOverviewController;
+use App\Http\Controllers\Admin\AdminProfitController;
 use App\Http\Controllers\Admin\AdminPasswordController;
 use App\Http\Controllers\Admin\AdminReconciliationController;
 use App\Http\Controllers\Admin\AdminWalletFreezesController;
@@ -341,6 +342,9 @@ Route::prefix('admin')->group(function () {
             Route::put('settings/{group}/{key}', [AdminSettingsController::class, 'update'])
                 ->whereIn('group', SettingRules::GROUPS);
             Route::post('settings/fx/confirm-rates', [AdminSettingsController::class, 'confirmRates']);
+
+            Route::get('profit', [AdminProfitController::class, 'index']);
+            Route::get('profit/export', [AdminProfitController::class, 'export']);
 
             Route::get('bill-payments', [AdminBillPaymentsController::class, 'index']);
             Route::get('bill-payments/summary', [AdminBillPaymentsController::class, 'summary']);
