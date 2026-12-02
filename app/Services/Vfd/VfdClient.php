@@ -364,14 +364,15 @@ class VfdClient
     // MONEY
     // ═════════════════════════════════════════════════════════════════════
 
-    public function accountEnquiry(string $accountNumber): array
+    /** $timeout: seconds to wait for VFD (the home balance uses a short one). */
+    public function accountEnquiry(string $accountNumber, int $timeout = 20): array
     {
         if (!$this->configured()) {
             return ['success' => false, 'message' => 'VFD is not configured.'];
         }
 
         try {
-            $response = $this->http(20)->get($this->baseUrl() . '/account/enquiry', [
+            $response = $this->http($timeout)->get($this->baseUrl() . '/account/enquiry', [
                 'accountNumber' => $accountNumber,
             ]);
         } catch (ConnectionException $e) {

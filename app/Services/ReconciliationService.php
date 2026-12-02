@@ -311,8 +311,8 @@ class ReconciliationService
             ]);
     }
 
-    /** Anything for this customer still waiting for the bank. */
-    private function inFlight(User $user): array
+    /** Anything for this customer still waiting for the bank (also used by WalletBalanceService). */
+    public function inFlight(User $user): array
     {
         $found = [
             'savings_movements' => SavingsMovement::where('user_id', $user->id)->where('status', SavingsMovement::RESERVED)->count(),

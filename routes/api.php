@@ -45,6 +45,7 @@ use App\Http\Controllers\AccountClosureController;
 use App\Http\Controllers\TransactionController;
 use App\Http\Controllers\TransferController;
 use App\Http\Controllers\VirtualCardController;
+use App\Http\Controllers\WalletController;
 use App\Http\Controllers\Webhooks\VfdWebhookController;
 use App\Http\Middleware\EnsureScreeningCleared;
 use App\Http\Middleware\EnsureDeviceTrusted;
@@ -84,6 +85,7 @@ Route::middleware('app.origin')->group(function () {
 
         Route::middleware(['balance.integrity'])->group(function () {
             Route::get('me', [AuthController::class, 'me']);
+            Route::get('wallet/balance', [WalletController::class, 'balance'])->middleware('throttle:30,1');
         });
 
         // PIN
