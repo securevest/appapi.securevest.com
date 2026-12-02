@@ -48,6 +48,7 @@ use Laravel\Sanctum\HasApiTokens;
  * @property string|null $vfd_account_name
  * @property \Illuminate\Support\Carbon|null $vfd_account_created_at
  * @property string $status
+ * @property bool $is_tester
  * @property int|null $risk_score
  * @property string|null $risk_level
  * @property array|null $risk_factors
@@ -77,6 +78,15 @@ use Laravel\Sanctum\HasApiTokens;
 class User extends Authenticatable
 {
     use HasApiTokens, HasFactory, Notifiable, SoftDeletes;
+
+    protected static function booted(): void
+    {
+        // A registered email on the testers list is flagged as a tester
+        // the moment the account is created (only while VFD is off).
+        static::created(function (User $user) {
+            app(\App\Services\TesterService::class)->flagUser($user);
+        });
+    }
 
     /**
      * Risk fields: shown only in admin responses (call makeVisible), never
@@ -166,6 +176,7 @@ class User extends Authenticatable
             'pin' => 'hashed',
             'nin' => 'encrypted',
             'bvn' => 'encrypted',
+            'is_tester' => 'boolean',
             'ngn_balance' => 'decimal:2',
             'usd_balance' => 'decimal:2',
             'risk_factors' => 'array',
@@ -188,6 +199,14 @@ class User extends Authenticatable
         return Attribute::make(
             get: fn () => $this->risk_override_level ?? $this->risk_level,
         );
+    }
+
+    /**
+     * Test mode applies to a tester account, and only while VFD is off.
+     */
+    public function inTestMode(): bool
+    {
+        return (bool) $this->is_tester && app(\App\Services\TesterService::class)->vfdIsOff();
     }
 
     public function referredUsers()

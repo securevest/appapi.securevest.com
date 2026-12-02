@@ -23,6 +23,7 @@ use App\Http\Controllers\Admin\AdminSupportTicketsController;
 use App\Http\Controllers\Admin\AdminSupportSettingsController;
 use App\Http\Controllers\Admin\AdminPromoBannersController;
 use App\Http\Controllers\Admin\AdminSystemController;
+use App\Http\Controllers\Admin\AdminTestersController;
 use App\Http\Controllers\Admin\AdminUserController;
 use App\Http\Controllers\Auth\AuthController;
 use App\Http\Controllers\Auth\OtpController;
@@ -392,6 +393,11 @@ Route::prefix('admin')->group(function () {
 
             // Dollar cards on/off.
             Route::put('system/cards', [AdminSystemController::class, 'updateCards']);
+
+            // Testers: emails allowed to try the app while VFD is off.
+            Route::get('testers', [AdminTestersController::class, 'index']);
+            Route::post('testers', [AdminTestersController::class, 'store']);
+            Route::delete('testers/{tester}', [AdminTestersController::class, 'destroy'])->whereNumber('tester');
 
             Route::get('admins', [AdminManagementController::class, 'index']);
             Route::post('admins', [AdminManagementController::class, 'store']);
