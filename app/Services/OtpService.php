@@ -24,7 +24,10 @@ class OtpService
     {
         $this->guardResendCooldown($user);
 
-        $code = (string) random_int(100000, 999999);
+        // Store-review account: a fixed code, no email. Everything else about
+        // the code (expiry, attempts, purpose) works exactly as normal.
+        $fixed = $this->reviewCode($user, $purpose);
+        $code = $fixed ?? (string) random_int(100000, 999999);
 
         // Never log the code itself: anyone who can read the logs could sign in.
         Log::info("Sending OTP for user {$user->id}, purpose: {$purpose}");
@@ -35,6 +38,10 @@ class OtpService
             'otp_purpose' => $purpose,
             'otp_attempts' => 0,
         ])->save();
+
+        if ($fixed !== null) {
+            return;
+        }
 
         try {
             Mail::to($user->email)->send(new OtpMail($code, $purpose));
@@ -89,6 +96,38 @@ class OtpService
             'email_verification' => $user->forceFill(['email_verified_at' => now()])->save(),
             default => null,
         };
+    }
+
+    /**
+     * The fixed code for the app-store review account, or null.
+     *
+     * Only when ALL of these hold:
+     *  - REVIEW_OTP_EMAIL and REVIEW_OTP_CODE (6 digits) are set on the server
+     *  - the user's email is exactly that email
+     *  - the user is a test account in test mode (listed on the Testers page,
+     *    VFD off), so the account only ever holds pretend money
+     *  - the purpose is login or email verification (never password reset)
+     *
+     * Ending testing or switching VFD on turns it off automatically.
+     */
+    private function reviewCode(User $user, string $purpose): ?string
+    {
+        $email = strtolower(trim((string) config('otp.review_email')));
+        $code = (string) config('otp.review_code');
+
+        if ($email === '' || !preg_match('/^\d{6}$/', $code)) {
+            return null;
+        }
+
+        if (!in_array($purpose, ['login', 'email_verification'], true)) {
+            return null;
+        }
+
+        if (strtolower(trim((string) $user->email)) !== $email) {
+            return null;
+        }
+
+        return $user->inTestMode() ? $code : null;
     }
 
     /**
